@@ -36,6 +36,9 @@ Copy individual dirs if you want a subset.
 |---|---|
 | `/boost` | Unblock engineering, algorithm and research work with focused experiments, side-agent missions and a verified handback; includes questions for steering stuck investigations. |
 | `/plan-work` | Turn an initiative into a vision, milestones, epics and dependency-ordered tasks with acceptance evidence and a concrete first deliverable. |
+| `/first-slice` | Write a project's vision, milestone roadmap, first milestone plan and agent execution plan, then drive successive builds through 3-layer depth instead of stopping at shallow POCs. |
+| `/counterfactual-data-engine` | Instrument multi-step planners, solvers, or decision hosts to log leak-free counterfactual candidate sets, constraint-violation repair pairs, and group-split datasets for specialist models. |
+| `/invariant-cascade-bakeoff` | Design and evaluate constrained decision cascades where deterministic pre/post guards enforce hard invariants and every specialist claim is tested against lookup and tree baselines on end-to-end replay. |
 | `/consensus` | Collect independent proposals and explicit votes in a shared folder across apps and providers; optionally run a bounded Claude/Codex comparison. |
 | `/course-qa` | Audit a course's teaching, assessments, projects, visuals, accessibility and writing, preserving coverage and evidence for concrete improvements. |
 | `/work-driver` | Drive N parallel tasks to merge through ship's `ship driver` engine (import → dispatch → poll → judgment → land → record). The engine owns the loop; the skill keeps the policy — review-cycle cap, strategy selection, the merge call. |

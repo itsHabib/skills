@@ -44,10 +44,15 @@ the caller can make. A local error, a whole-result discrepancy and an allowed
 correction may differ. Apply the proposed correction and check the full
 requirement, including constraints it could break.
 
-Before writing another patch, ask what observation would distinguish the
-current explanation from an alternative. Run that probe. Concrete failed
-inputs and measurements are usually better feedback than another general
-request to "think harder."
+Before writing another patch or escalating to a heavier search or model, run an
+**information-ceiling (blindfold) check**: pull a handful of failing and passing
+cases whose serialized inputs look nearly identical (state aliasing). If a domain
+expert given only those exact fields cannot separate them, no algorithm or model
+tier reading the same representation can beat the Bayes ceiling—stop changing the
+solver and extract the missing input signal or invoke a richer verifier. Ask what
+observation would distinguish the current explanation from an alternative, and
+run that probe. Concrete failed inputs and measurements are usually better
+feedback than another general request to "think harder."
 
 ## Keep useful work while exploring
 

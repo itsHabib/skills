@@ -99,8 +99,14 @@ and no-output cases. Put corrections next to the current conclusion and retain
 the evidence that changed it. A revealed final case becomes development data.
 
 Reassess when results contradict expectations, attempts repeat without new
-evidence, the input contract changes or a completion claim is approaching. Keep
-one active decision; use the [question table](references/questions.md) if useful.
+evidence, the input contract changes or a completion claim is approaching. Before
+another optimization pass on one stage of a multi-stage pipeline, bound the
+maximum end-to-end improvement if that stage reached perfection (Amdahl ceiling)
+and compare current performance with inter-expert agreement or evaluator noise.
+When consecutive passes move the grouped metric within uncertainty—or an unbuilt
+upstream/downstream stage dominates end-to-end error—freeze the stage and move
+to the real bottleneck. Keep one active decision; use the
+[question table](references/questions.md) if useful.
 Do not re-review unchanged work or repeat a settled question without a remaining
 check. Use each helper result before commissioning another round. At a resource
 limit, retain the unresolved point and continue authorized work that remains.

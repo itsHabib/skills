@@ -69,6 +69,10 @@ can check class precedence, unit/group correspondence, phase boundaries and
 missing-answer handling. Supply its contract and known-answer controls. An
 existing scorer's author may help, but shared authorship can share blind spots;
 review supplements executable checks and does not establish correctness alone.
+When auditing code, algorithms or invariants, prefer an **executable counterexample
+mission** over prose commentary: ask the helper to construct and run a minimal
+admissible input that passes existing checks while violating the caller's
+contract (or return the concrete check that blocked every attempted break).
 
 Save useful findings as they are discovered to the agreed artifact or lead
 handback channel, especially near the limit and before long operations. A prompt

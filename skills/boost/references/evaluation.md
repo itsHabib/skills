@@ -27,6 +27,12 @@ label does not establish that anything changed.
 Use permitted baseline or development runs to distinguish a prediction of the
 intended system from a prediction of defects in its implementation or judge.
 Keep judged-case outcomes out of that preparation for a blind prediction.
+For cold-start or end-to-end synthesis claims, verify that intermediate
+scaffolding in the test input—such as groupings, coordinate frames, candidate
+lists or ordering hints—was generated strictly from raw cold-start inputs rather
+than retained from the solved reference artifact. Removing final labels while
+leaving human-authored scaffolding in place measures partial completion, not
+end-to-end capability.
 
 ## Validate the measurement
 
