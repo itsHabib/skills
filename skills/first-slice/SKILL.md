@@ -2,7 +2,7 @@
 name: first-slice
 argument-hint: "[product or goal]"
 user_invocable: true
-description: Write a project's vision, milestone roadmap, first milestone plan and agent execution plan, then drive successive builds to full-vision depth instead of stopping at shallow POCs. Use to plan a new product, steer an ongoing build from evidence, or coach someone through a first slice.
+description: Write a project's vision, milestone roadmap, first milestone plan and agent execution plan, then drive successive builds to full-vision depth instead of stopping at shallow POCs. Use to plan a new product, steer an ongoing build from evidence, coach someone through a first slice, or test whether another agent can reproduce a useful result from a public brief.
 ---
 
 # First slice
@@ -32,6 +32,19 @@ Start `PRODUCT-PLAN.md` with a **60-second plain-English summary** someone can s
 
 Read the packet once cold as an incoming lead. From `PRODUCT-PLAN.md`, can you find the first assignment, its reference bar, the Layer 1/2/3 checks that finish it, and who chooses the next move? For a pure planning request, return the links in reading order and stop for discussion. When the user says **"go"** (or asks to plan and execute), save the packet first and immediately drive execution across milestones within authorized boundaries.
 
+### Why would someone choose your product?
+
+For products, put six short answers in the product plan. Adapt “pay” to time or attention when appropriate. Mark each answer **observed**, **hypothesis** or **unknown**. Link evidence or name one way to disprove the claim. Keep this out of unrelated tasks.
+
+1. Why would someone pay you when they could ask a general AI assistant or use their usual tool?
+2. What gets better for the next customer after one more use?
+3. What hard-won knowledge can you legitimately keep that a competitor lacks?
+4. What would still take six months to reproduce, and what evidence supports that estimate?
+5. How will people find you if you stop buying ads?
+6. If AI gets 100× more capable, which part becomes more valuable and which disappears?
+
+Pick the weakest consequential answer. Put a test for it in the next milestone. When easy copying could change the investment decision, or you want a direct test, use the competitor exercise below. For planning only, specify the exercise and stop at the plan.
+
 ## 2. Force depth inside each milestone (sequential specialists, never Pass-1 victory)
 
 Prose vision summaries lose resolution every time a lead delegates to a worker, and one generalist writing twelve files in one turn produces `6/10` depth everywhere. Counter both habits explicitly:
@@ -42,6 +55,14 @@ Prose vision summaries lose resolution every time a lead delegates to a worker, 
   2. **Craft / feel finisher:** A fresh pass that doesn't have to build plumbing—spending its entire attention pushing Layer 3 (game feel and lighting, book-grade technical depth, visual pacing, UX sharpness).
   3. **Blind breaker (with real eyes):** Receives *only* the user-facing artifact and the reference bar—never the builder's self-justification. Opens the actual rendered screenshots, video/audio, playable build, or output file in target validation tools; tests adversarial/changed inputs; and names the top concrete craft gaps between our build and the reference.
 - **Pass 1 is never done.** Require at least one critique-and-deepen cycle (`Build -> Eyes-On & Physical-Floor Critique -> Targeted Craft Pass -> Re-check`) inside a milestone before marking it complete. Pair AI blind reviews with objective human-perception or physics checks so an AI with infinite patience and OCR speed never rubber-stamps unwatchable or unplayable output.
+
+### Can an independent agent deliver the same result?
+
+- Pick one customer decision. Freeze the public brief, output contract, time and tool budget, incumbent revision, hidden examples with independently known answers, error costs and pass rules before scoring. Include an ordinary case, an empty or negative case and a messy case. State which parts of the customer journey this excludes.
+- When execution and delegation are authorized, give one or two fresh agents identical public inputs and separate work areas. Ask for usable outputs or a working substitute within the budget. Keep your source, prior discussion, private data, other entries, answers and grader feedback out of their context. Record isolation limits. Freeze submissions and report overruns, leaks or failed runs separately. Never count a blocked attempt as an advantage.
+- Run the real product and each entry on the same unseen cases. Report absolute passes, costly errors, wins unique to each side and shared failures. For a “90% copied” claim, divide cases **both passed** by the cases **your product passed** for one challenger at a time. Show counts, mark a zero denominator undefined and set an absolute quality floor. Never pool agents or equate overlap with market share, customer value or willingness to pay.
+- Look for a result both methods got wrong in the same way. Compare individual fields against the answer key even when a different error already failed the case. Isolate the mistake with two examples that differ in just one relevant detail.
+- Add the result to the decision log. Name what was easy to copy, what remains untested and which customer mistake to prevent next. Preserve a minimal synthetic regression and replay instructions. Learn from customer failures only with permission and within retention limits. Keep sensitive logic private. Choose one change, assign an owner and retest on fresh cases plus prior successes. A shared failure is an opportunity. Re-run the competition when the job, capability or evidence changes.
 
 ## 3. Steer across milestones (asymmetric competing bets + living state)
 
@@ -58,4 +79,4 @@ The lead compares expected user value, cost, and uncertainty; selects the next a
 
 > Plan [product] for [audience]. The larger outcome is [why it matters]. The quality reference is [observable detail or local file]. Even if every listed feature passed unit tests, I would still be disappointed if [plausible miss].
 >
-> First scout existing local work and real user pain points. Save a plain-English planning packet (`PRODUCT-PLAN.md`, `MILESTONE-1.md`, `AGENT-EXECUTION-PLAN.md`) starting with a 60-second summary box. Detail the finished vision, rough milestones, Milestone 1 across all three depth layers (working skeleton, real-world grit, signature craft), and the right-sized agent team (sequential builder -> craft finisher -> blind eyes-on evaluator, plus Skeptic vs. Ambition Pusher ideation between milestones). Send the links in reading order—or if I also said "go," immediately drive Milestone 1 onward through real depth checks.
+> First scout existing local work and real user pain points. Save a plain-English planning packet (`PRODUCT-PLAN.md`, `MILESTONE-1.md`, `AGENT-EXECUTION-PLAN.md`) starting with a 60-second summary box. Detail the finished vision, rough milestones, Milestone 1 across all three depth layers (working skeleton, real-world grit, signature craft), and the right-sized agent team (sequential builder -> craft finisher -> blind eyes-on evaluator, plus Skeptic vs. Ambition Pusher ideation between milestones). For a product, answer the six questions about substitutes and plan a timed competitor exercise if copying is a material risk. Send the links in reading order—or if I also said "go," immediately drive Milestone 1 onward through real depth checks.
