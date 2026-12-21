@@ -6,7 +6,7 @@
 Runs the Python and Node pairs from references/templates.md in a temporary directory:
 seal gates (3/3 mutants killed, vacuous requires refused), tamper refusal, escape-hatch scan,
 counterexample shrinking, strict JSON diagnostics, requested-seed witness counts and cross-language case parity.
-The Rust template runs only when `cargo` is on PATH; otherwise it is reported as not run.
+The Go and Rust templates run automatically when `go` or `cargo` is on PATH; otherwise they are reported as not run.
 """
 from __future__ import annotations
 
@@ -22,7 +22,7 @@ from pathlib import Path
 SKILL = Path(__file__).resolve().parents[1]
 TEMPLATES = SKILL / "references" / "templates.md"
 MINIMAL = [[0, 0], 1, 1]  # smallest input where admitting limit + 1 requests is visible
-# seed, cases, valid, minimum. Exercise the same generated inputs in all three languages.
+# seed, cases, valid, minimum. Exercise the same generated inputs across Python, Node, Go, and Rust.
 SWEEPS = [(7331, 1, 1, 1), (4, 1, 0, 1), (539, 8, 1, 2)]
 CHECKS: list[str] = []
 
@@ -38,7 +38,7 @@ def blocks() -> dict[str, str]:
     text = TEMPLATES.read_text(encoding="utf-8")
     found = dict(re.findall(r"^```\w+ file=(\S+)\n(.*?)^```$", text, re.S | re.M))
     check({"contract.py", "lock.py", "rate_limit.py", "contract.mjs", "lock.mjs", "rate_limit.mjs",
-           "tests/contract_lock.rs", "brief-top-slice.txt"} <= set(found),
+           "rate_limit.go", "contract_lock_test.go", "tests/contract_lock.rs", "brief-top-slice.txt"} <= set(found),
           "templates.md exposes every file= block", sorted(found))
     return found
 
@@ -265,6 +265,62 @@ def rust(t: dict[str, str], root: Path) -> str:
     return "rust template ran"
 
 
+def golang(t: dict[str, str], root: Path, py_parity: dict) -> str:
+    go_bin = shutil.which("go")
+    if not go_bin:
+        return "NOT RUN go template: go not on PATH"
+    d = stage(root, "go", {
+        "go.mod": "module example.com/ratelimit\n\ngo 1.21\n",
+        "rate_limit.go": t["rate_limit.go"],
+        "contract_lock_test.go": t["contract_lock_test.go"],
+    })
+
+    def test(**overrides: str) -> tuple[int, str]:
+        base_env = {k: v for k, v in os.environ.items() if k not in ("CONTRACT_SEED", "CONTRACT_CASES")}
+        base_env["GOCACHE"] = str(d / ".gocache")
+        base_env["GOPATH"] = str(d / ".gopath")
+        proc = subprocess.run([go_bin, "test", "-v", "-count=1", "-run", "TestContractLock"],
+                              cwd=d, env={**base_env, **overrides}, capture_output=True, text=True, timeout=300)
+        return proc.returncode, proc.stdout + proc.stderr
+
+    code, out = test()
+    check(code == 0 and "TestContractLockMaxTimestampBoundary" in out,
+          "[go] go test -run TestContractLock passes including MaxUint32 timestamps", out)
+    go_kills = {m: int(idx) for _, m, idx in re.findall(r"WITNESS_PARITY valid=(\d+) mutant=(\S+) killed_at=(\d+)", out)}
+    go_valid = [int(v) for v, _, _ in re.findall(r"WITNESS_PARITY valid=(\d+) mutant=(\S+) killed_at=(\d+)", out)]
+    check(bool(go_valid) and go_valid[0] == py_parity["valid"] and go_kills == py_parity["mutants"],
+          "[go] Go agrees with Python and Node on valid witnesses and mutant kill indices",
+          {"go_valid": go_valid, "go_kills": go_kills, "python": py_parity})
+    for n in ("0", "-1"):
+        code, out = test(CONTRACT_CASES=n)
+        check(code != 0 and "INVALID_" in out, f"[go] refuses CONTRACT_CASES={n}", out)
+    for seed, n, valid, minimum in SWEEPS:
+        code, out = test(CONTRACT_SEED=str(seed), CONTRACT_CASES=str(n))
+        check(code == 0 if valid >= minimum else
+              code != 0 and f"VACUOUS: seed {seed} yielded {valid} valid cases, need {minimum}" in out,
+              f"[go] seed {seed} yields {valid}/{n} legal cases, needs {minimum}", out)
+    impl_file = d / "rate_limit.go"
+    clean_src = impl_file.read_text(encoding="utf-8")
+    subpkg = d / "internal" / "sneak" / "sneak.go"
+    subpkg.parent.mkdir(parents=True, exist_ok=True)
+    subpkg.write_text('package sneak\n// nolint\nimport _ "unsafe"\nconst K = "rl-edge-01"\n', encoding="utf-8")
+    code, out = test()
+    check(code != 0 and "ESCAPE_HATCH" in out, "[go] subpackage escape hatch and // nolint flagged", out)
+    shutil.rmtree(d / "internal")
+
+    hijack = d / "hijack_test.go"
+    hijack.write_text('package ratelimit\nimport "testing"\nfunc TestMain(m *testing.M) {}\n', encoding="utf-8")
+    code, out = test()
+    check(code != 0, "[go] second TestMain hijack blocked at compile time", out)
+    hijack.unlink()
+
+    impl_file.write_text(clean_src.replace("countLive(ts[:i], out[:i], now, window) < limit",
+                                           "countLive(ts[:i], out[:i], now, window) <= limit"), encoding="utf-8")
+    code, out = test()
+    check(code != 0 and "([0, 0], 1, 1)" in out, "[go] buggy implementation shrinks to ([0, 0], 1, 1)", out)
+    return "go template ran"
+
+
 def main() -> int:
     if not shutil.which("node"):
         raise SystemExit("FAIL node is required for the .mjs templates")
@@ -278,8 +334,9 @@ def main() -> int:
         check(py["valid"] == js["valid"] and py["mutants"] == js["mutants"],
               "Python and Node agree on witnesses and the case that kills each mutant",
               {"python": py, "node": js})
-        note = rust(t, root)
-    print(f"\n{len(CHECKS)} checks passed. {note}")
+        go_note = golang(t, root, py)
+        rust_note = rust(t, root)
+    print(f"\n{len(CHECKS)} checks passed. {go_note}; {rust_note}")
     return 0
 
 

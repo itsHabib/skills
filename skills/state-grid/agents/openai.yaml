@@ -1,0 +1,4 @@
+interface:
+  display_name: "State Grid"
+  short_description: "Exhaustive State x Event matrix checker and test emitter"
+  default_prompt: "Use $state-grid to enumerate every State x Event transition without wildcard cells, verify completeness, and generate table-driven tests."

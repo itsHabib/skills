@@ -1,0 +1,4 @@
+interface:
+  display_name: "Blast-Radius Pin"
+  short_description: "Disk-verified caller checklist and exemplar pin"
+  default_prompt: "Use $blast-radius-pin to pin verbatim signatures, every caller/importer site, and one repo exemplar before editing shared code."

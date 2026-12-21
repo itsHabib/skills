@@ -1,0 +1,4 @@
+interface:
+  display_name: "Blind Breaker"
+  short_description: "Added-line escape-hatch scan and cold-read red-team packet"
+  default_prompt: "Use $blind-breaker to scan added diff lines for escape hatches and run a zero-rationale cold-read attempt to break the patch."

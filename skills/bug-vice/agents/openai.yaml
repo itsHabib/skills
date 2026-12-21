@@ -1,0 +1,4 @@
+interface:
+  display_name: "Bug Vice"
+  short_description: "Red-repro gate and two-strike revert discipline"
+  default_prompt: "Use $bug-vice to pin a fast failing reproducer first, test one falsifiable single-seam hypothesis at a time, and revert after two misses."

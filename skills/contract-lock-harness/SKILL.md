@@ -22,7 +22,7 @@ Each gate below closes one of these. The mutant gate catches weakening, the witn
 
 ## The protocol
 
-Copy the zero-dependency Python, Node or Rust files from [references/templates.md](references/templates.md). Choose one harness for both sealing and verification; each uses its own lock format and pin. The standalone Python and Node harnesses import the implementation inside the verifier process, so run them only in a sandboxed or trusted workspace.
+Copy the zero-dependency Python, Node, Go or Rust files from [references/templates.md](references/templates.md). Choose one harness for both sealing and verification; each uses its own lock format and pin. The standalone Python and Node harnesses import the implementation inside the verifier process, so run them only in a sandboxed or trusted workspace.
 
 ### 1. Author the read-only contract (Key 1, under 60 lines)
 
@@ -62,9 +62,9 @@ python3 lock.py verify contract.py rate_limit.py $(git diff --name-only --diff-f
 python3 lock.py verify contract.py rate_limit.py --pin LOCK_SHA --seed $RANDOM --cases 5000
 ```
 
-`verify` refuses cold (exit 2, implementation never imported) if the lock does not match the pin, or if the contract or harness hash differs from the lock. A worker who edits the contract and re-seals still fails because the pin came from you. Otherwise it scans every listed file for escape hatches and forbidden literals, checks the examples and sweeps the seeded cases. On the first failing case it shrinks the input greedily. It drops list chunks, then lowers each number toward zero, keeping only candidates that are still legal and still fail. The output is the **VBOM**, a verification bill of materials. It records `passed`, every hash, the seed, case and valid-case counts, the hatches found and the counterexample with its original and shrunk input.
+`verify` refuses cold (exit 2, implementation never imported) if the lock is missing or does not match the pin, or if the contract or harness hash differs from the lock. Otherwise it scans every listed file for escape hatches and forbidden literals, checks the examples and sweeps the seeded cases. On the first failing case it shrinks the input greedily (dropping list chunks, then lowering numbers toward zero while keeping candidates legal and failing) and emits a **VBOM** (verification bill of materials) recording hashes, seed, valid-case counts, hatches and the shrunk counterexample.
 
-Accept only `"passed": true` on both the sealed seed and a fresh one. Verification requires a positive case count and at least `min(MIN_WITNESSES, max(1, cases // 4))` legal cases from the requested seed itself. Examples and extra seeds cannot satisfy this check. For the template's off-by-one builder, the 1,000-case input shrinks to `[[0, 0], 1, 1]`. Two requests at time 0 with a limit of 1 are both admitted.
+Accept only `"passed": true` on both the sealed seed and a fresh one (`min(MIN_WITNESSES, max(1, cases // 4))` legal witnesses from the requested seed itself; for the template's off-by-one builder, 1,000 cases shrink to `[[0, 0], 1, 1]`).
 
 **Finite decision tables and trees.** If the deliverable maps a finite grid of thresholds to actions, a seeded sample is not enough. Make `generate_case` index every cell (`CASES` = cell count) so the sweep is exhaustive and the VBOM shows the 100% cell count; otherwise report sampled coverage explicitly.
 
@@ -74,9 +74,10 @@ Report the lock hash you pinned, both VBOMs (sealed and fresh seed), the shrunk 
 
 ## Limits
 
-- A sweep is a sample unless the domain is enumerated. Say which you ran.
-- The scan is a tripwire, not a proof. Renamed helpers or hatches in unlisted files can pass it, so list every changed file and read the diff.
-- `ensures` can be wrong too. Mutants show it is strict enough to catch the planted bugs. Only hand-worked examples or a second author show it means what you intended.
-- An implementation that loops forever hangs the harness. Run verify under a timeout in automation.
+- A sweep is a sample unless enumerated; the hatch scan is a tripwire, so pass every changed file and read the diff.
+- `ensures` can be wrong too (pair mutants with hand-worked examples), and infinite loops require an outer timeout.
+- Check templates after edits: `python3 -B scripts/verify_skill_templates.py` (from this skill's directory).
 
-Check the templates after editing them: `python3 -B scripts/verify_skill_templates.py` (from this skill's directory).
+## No-shell / prose-only fallback
+
+When running without runtime execution, separate the keys across two turns or agents: lock explicit `requires`/`ensures`, three boundary witnesses, and three wrong mental mutants that `ensures` rejects before writing implementation code; forbid silent catches or test edits; and step through unseen boundary inputs by hand.

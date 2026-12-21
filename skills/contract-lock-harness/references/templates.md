@@ -2,9 +2,9 @@
 
 Every template locks the same example: a sliding-window rate limiter. `admit(ts, limit, window)` takes non-decreasing request timestamps and returns one boolean per request. Request `i` is admitted iff fewer than `limit` **admitted** requests fall in `(ts[i] - window, ts[i]]`.
 
-All three languages use the same mulberry32 stream seeded per case with `seed + i * 0x9E3779B9`, so case 417 under seed 7331 is the same input in Python, Node and Rust. A counterexample found by one harness replays in the others.
+All four languages use the same mulberry32 stream seeded per case with `seed + i * 0x9E3779B9`, so case 417 under seed 7331 is the same input in Python, Node, Go and Rust. A counterexample found by one harness replays in the others.
 
-`scripts/verify_skill_templates.py` materializes every block below marked `file=` and runs the Python and Node pairs end to end. The Rust block is a reference and is only exercised when `cargo` is on `PATH`.
+`scripts/verify_skill_templates.py` materializes every block below marked `file=` and runs the Python and Node pairs end to end. The Go and Rust blocks are exercised automatically whenever `go` or `cargo` is on `PATH`.
 
 Replace the contract body (`ENTRY`, `requires`, `ensures`, `generate_case`, `EXAMPLES`, `MUTANTS`, `FIXTURE_FORBIDDEN_LITERALS`) for your function. Keep the harness unchanged so its hash stays meaningful.
 
@@ -183,7 +183,12 @@ def scan(paths, forbidden):
             for m in re.finditer(r"(?<!\w)" + re.escape(lit) + r"(?!\w)", src):
                 found.add((str(path), src.count("\n", 0, m.start()) + 1, "fixture-literal"))
         if str(path).endswith(".py"):
-            for node in ast.walk(ast.parse(src)):
+            try:
+                tree = ast.parse(src)
+            except SyntaxError as exc:
+                found.add((str(path), exc.lineno or 1, "syntax-error"))
+                continue
+            for node in ast.walk(tree):
                 if isinstance(node, ast.ExceptHandler) and not any(isinstance(n, ast.Raise) for n in ast.walk(node)):
                     found.add((str(path), node.lineno, "swallowed-exception"))
     return [{"file": f, "line": ln, "kind": k, "text": Path(f).read_text().splitlines()[ln - 1].strip()}
@@ -229,22 +234,31 @@ def emit(a, vbom, code):
 def verify(a):
     contract = Path(a.contract)
     lock_path = Path(a.lock or contract.parent / ".contract-lock.json")
+    if not lock_path.is_file():
+        return emit(a, {"passed": False, "failures": ["TAMPERED_LOCK: missing .contract-lock.json"],
+                        "contract": str(contract), "lock_sha256": None}, 2)
     vbom = {"passed": False, "failures": [], "contract": str(contract), "lock_sha256": sha(lock_path)}
-    lock = json.loads(lock_path.read_text())
+    try:
+        lock = json.loads(lock_path.read_text())
+    except (OSError, ValueError):
+        vbom["failures"].append("TAMPERED_LOCK: corrupt .contract-lock.json")
+        return emit(a, vbom, 2)
     if vbom["lock_sha256"] != a.pin:
         vbom["failures"].append("TAMPERED_LOCK: .contract-lock.json does not match the pinned sha256")
-    if sha(contract) != lock["contract_sha256"]:
+    if not contract.is_file() or sha(contract) != lock.get("contract_sha256"):
         vbom["failures"].append("TAMPERED_CONTRACT: contract sha256 differs from the lock")
-    if sha(__file__) != lock["harness_sha256"]:
+    if sha(__file__) != lock.get("harness_sha256"):
         vbom["failures"].append("TAMPERED_HARNESS: lock.py sha256 differs from the lock")
-    n = lock["cases"] if a.cases is None else a.cases
+    n = lock.get("cases") if a.cases is None else a.cases
+    seed = lock.get("seed") if a.seed is None else a.seed
     if type(n) is not int or n < 1:
         vbom["failures"].append("INVALID_CASES: expected a positive integer")
+    if type(seed) is not int:
+        vbom["failures"].append("INVALID_SEED: expected an integer")
     if vbom["failures"]:  # refuse cold: never import code from a broken seal
         return emit(a, vbom, 2)
     c = load(contract)
     files = [a.impl, *a.extra]
-    seed = lock["seed"] if a.seed is None else a.seed
     minimum = min(getattr(c, "MIN_WITNESSES", 50), max(1, n // 4))
     vbom.update(contract_sha256=lock["contract_sha256"], seed=seed, cases=n, valid_cases=0,
                 implementation={f: sha(f) for f in files},
@@ -508,10 +522,13 @@ function emit(a, vbom, code) {
 
 async function verify(a) {
   const lockPath = a.lock ?? join(dirname(a.contract), ".contract-lock.json");
-  const vbom = { passed: false, failures: [], contract: a.contract, lock_sha256: sha(lockPath) };
-  const lock = JSON.parse(readFileSync(lockPath, "utf8"));
+  let lockSha = null, lock = null, contractSha = null;
+  try { lockSha = sha(lockPath); lock = JSON.parse(readFileSync(lockPath, "utf8")); } catch {}
+  const vbom = { passed: false, failures: [], contract: a.contract, lock_sha256: lockSha };
+  if (!lock) { vbom.failures.push("TAMPERED_LOCK: missing or corrupt .contract-lock.json"); return emit(a, vbom, 2); }
   if (vbom.lock_sha256 !== a.pin) vbom.failures.push("TAMPERED_LOCK: .contract-lock.json does not match the pinned sha256");
-  if (sha(a.contract) !== lock.contract_sha256) vbom.failures.push("TAMPERED_CONTRACT: contract sha256 differs from the lock");
+  try { contractSha = sha(a.contract); } catch {}
+  if (contractSha !== lock.contract_sha256) vbom.failures.push("TAMPERED_CONTRACT: contract sha256 differs from the lock");
   if (sha(fileURLToPath(import.meta.url)) !== lock.harness_sha256) vbom.failures.push("TAMPERED_HARNESS: lock.mjs sha256 differs from the lock");
   const seed = a.seed ?? lock.seed, n = a.cases ?? lock.cases;
   if (!Number.isSafeInteger(n) || n < 1) vbom.failures.push("INVALID_CASES: expected a positive integer");
@@ -591,6 +608,417 @@ export function admit(ts, limit, window) {
     out.push(live < limit);
   });
   return out;
+}
+```
+
+## Go
+
+One external black-box test (`package ratelimit_test`) holds `TestMain`, the contract, mulberry32 generator, planted mutants, module-wide escape-hatch scan and greedy shrinker. Put the implementation in `rate_limit.go` (`package ratelimit`) and replace `example.com/ratelimit` with your module import path. Seal with a SHA-256 file; `go test -count=1` is the verifier.
+
+```sh
+shasum -a 256 contract_lock_test.go > .contract-lock.sha256                          # seal (Key 1)
+shasum -a 256 .contract-lock.sha256                                                  # pin this in the brief
+shasum -a 256 -c .contract-lock.sha256 && go test -count=1 -v -run TestContractLock  # verify
+CONTRACT_SEED=$RANDOM CONTRACT_CASES=5000 go test -count=1 -run TestContractLock     # fresh seed
+```
+
+### `rate_limit.go`
+
+```go file=rate_limit.go
+package ratelimit
+
+// Admit returns true for request i iff fewer than limit earlier admitted
+// requests fall within (ts[i]-window, ts[i]].
+func Admit(ts []uint32, limit, window uint32) []bool {
+	out := make([]bool, len(ts))
+	for i, now := range ts {
+		out[i] = countLive(ts[:i], out[:i], now, window) < limit
+	}
+	return out
+}
+
+func countLive(priorTS []uint32, admitted []bool, now, window uint32) uint32 {
+	var live uint32
+	for j, prev := range priorTS {
+		if admitted[j] && now-prev < window {
+			live++
+		}
+	}
+	return live
+}
+```
+
+### `contract_lock_test.go` — the sealed spec + harness (Key 1 writes this)
+
+```go file=contract_lock_test.go
+// Read-only contract for Admit. Sealed before dispatch; the builder edits rate_limit.go only.
+package ratelimit_test
+
+import (
+	"fmt"
+	"io/fs"
+	"math"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"testing"
+
+	"example.com/ratelimit" // replace with your module/package import path
+)
+
+const (
+	defaultSeed  uint32 = 7331
+	defaultCases uint32 = 1000
+	minWitnesses int    = 50
+)
+
+var (
+	fixtureForbiddenLiterals = []string{"rl-edge-01", "7331"}
+	escapeHatches            = []string{
+		"recover(", "_ = err", "os.Exit", "syscall.Exit",
+		"log.Fatal", "log.Panic", "t.Skip", "testing.Short", "TestMain",
+		"//nolint", "// nolint", "//go:linkname", `"unsafe"`,
+	}
+)
+
+// TestMain owns test execution so no builder file can define a silent no-op TestMain.
+func TestMain(m *testing.M) {
+	os.Exit(m.Run())
+}
+
+type caseInput struct {
+	ts     []uint32
+	limit  uint32
+	window uint32
+}
+
+func (c caseInput) String() string {
+	parts := make([]string, len(c.ts))
+	for i, v := range c.ts {
+		parts[i] = strconv.FormatUint(uint64(v), 10)
+	}
+	return fmt.Sprintf("([%s], %d, %d)", strings.Join(parts, ", "), c.limit, c.window)
+}
+
+type admitFn func(caseInput) []bool
+
+// rng implements mulberry32 with the exact stream used by lock.py, lock.mjs and contract_lock.rs.
+type rng struct{ s uint32 }
+
+func newRng(seed, i uint32) *rng { return &rng{s: seed + i*0x9E3779B9} }
+
+func (r *rng) next() uint32 {
+	r.s += 0x6D2B79F5
+	t := r.s
+	t = (t ^ (t >> 15)) * (t | 1)
+	t = t ^ (t + ((t ^ (t >> 7)) * (t | 61)))
+	return t ^ (t >> 14)
+}
+
+func (r *rng) below(n uint32) uint32 { return r.next() % n }
+
+func requires(c caseInput) bool {
+	if c.limit < 1 || c.window < 1 || len(c.ts) > 64 {
+		return false
+	}
+	for i := 1; i < len(c.ts); i++ {
+		if c.ts[i-1] > c.ts[i] {
+			return false
+		}
+	}
+	return true
+}
+
+func windowLive(ts []uint32, y []bool, idx int, window uint32, edge, countRejected bool) uint32 {
+	var live uint32
+	for j := 0; j < idx; j++ {
+		if !y[j] && !countRejected {
+			continue
+		}
+		delta := ts[idx] - ts[j]
+		if (edge && delta <= window) || (!edge && delta < window) {
+			live++
+		}
+	}
+	return live
+}
+
+func ensures(c caseInput, y []bool) bool {
+	if len(y) != len(c.ts) {
+		return false
+	}
+	for i := 0; i < len(c.ts); i++ {
+		if y[i] != (windowLive(c.ts, y, i, c.window, false, false) < c.limit) {
+			return false
+		}
+	}
+	return true
+}
+
+func generateCase(r *rng, i uint32) caseInput {
+	count := r.below(2 + i%16)
+	ts := make([]uint32, 0, count)
+	var cur uint32
+	for j := uint32(0); j < count; j++ {
+		cur += r.below(3)
+		ts = append(ts, cur)
+	}
+	limit := r.below(4) // 0 is invalid on purpose
+	return caseInput{ts: ts, limit: limit, window: 1 + r.below(4)}
+}
+
+func planted(c caseInput, edge bool, slack uint32, countRejected bool) []bool {
+	out := make([]bool, len(c.ts))
+	limit := c.limit + slack
+	if limit < c.limit {
+		limit = math.MaxUint32
+	}
+	for i := 0; i < len(c.ts); i++ {
+		out[i] = windowLive(c.ts, out, i, c.window, edge, countRejected) < limit
+	}
+	return out
+}
+
+func windowEdgeInclusive(c caseInput) []bool { return planted(c, true, 0, false) }
+func limitOffByOne(c caseInput) []bool       { return planted(c, false, 1, false) }
+func countsRejected(c caseInput) []bool      { return planted(c, false, 0, true) }
+
+type namedMutant struct {
+	name string
+	fn   admitFn
+}
+
+var mutants = []namedMutant{
+	{"window_edge_inclusive", windowEdgeInclusive},
+	{"limit_off_by_one", limitOffByOne},
+	{"counts_rejected", countsRejected},
+}
+
+func safeCall(fn admitFn, c caseInput) (out []bool, panicked bool) {
+	panicked = true
+	defer func() {
+		_ = recover()
+	}()
+	tsCopy := append([]uint32(nil), c.ts...)
+	out = fn(caseInput{ts: tsCopy, limit: c.limit, window: c.window})
+	return out, false
+}
+
+func fails(fn admitFn, c caseInput) bool {
+	y, panicked := safeCall(fn, c)
+	return panicked || !ensures(c, y)
+}
+
+func smallerU32(v uint32) []uint32 {
+	raw := []uint32{0, v / 2}
+	if v > 0 {
+		raw = append(raw, v-1)
+	}
+	var out []uint32
+	seen := map[uint32]bool{}
+	for _, k := range raw {
+		if k < v && !seen[k] {
+			seen[k] = true
+			out = append(out, k)
+		}
+	}
+	return out
+}
+
+func dropChunk(ts []uint32, start, size int) []uint32 {
+	end := start + size
+	if end > len(ts) {
+		end = len(ts)
+	}
+	shrunk := make([]uint32, 0, len(ts)-(end-start))
+	shrunk = append(shrunk, ts[:start]...)
+	return append(shrunk, ts[end:]...)
+}
+
+func replaceAt(ts []uint32, idx int, val uint32) []uint32 {
+	cp := append([]uint32(nil), ts...)
+	cp[idx] = val
+	return cp
+}
+
+func smaller(c caseInput) []caseInput {
+	var out []caseInput
+	for size := len(c.ts); size > 0; size /= 2 {
+		for start := 0; start < len(c.ts); start += size {
+			out = append(out, caseInput{ts: dropChunk(c.ts, start, size), limit: c.limit, window: c.window})
+		}
+	}
+	for k := 0; k < len(c.ts); k++ {
+		for _, v := range smallerU32(c.ts[k]) {
+			out = append(out, caseInput{ts: replaceAt(c.ts, k, v), limit: c.limit, window: c.window})
+		}
+	}
+	for _, v := range smallerU32(c.limit) {
+		out = append(out, caseInput{ts: c.ts, limit: v, window: c.window})
+	}
+	for _, v := range smallerU32(c.window) {
+		out = append(out, caseInput{ts: c.ts, limit: c.limit, window: v})
+	}
+	return out
+}
+
+func shrinkStep(x caseInput, fn admitFn, steps *int) (caseInput, bool) {
+	for _, cand := range smaller(x) {
+		*steps++
+		if requires(cand) && fails(fn, cand) {
+			return cand, true
+		}
+	}
+	return x, false
+}
+
+func shrink(x caseInput, fn admitFn) (caseInput, int) {
+	steps := 0
+	for {
+		next, ok := shrinkStep(x, fn, &steps)
+		if !ok {
+			return x, steps
+		}
+		x = next
+	}
+}
+
+func envUint32(t *testing.T, name string, fallback uint32) uint32 {
+	t.Helper()
+	raw, ok := os.LookupEnv(name)
+	if !ok {
+		return fallback
+	}
+	v, err := strconv.ParseUint(raw, 10, 32)
+	if err != nil {
+		t.Fatalf("INVALID_%s: expected uint32, got %q", name, raw)
+	}
+	return uint32(v)
+}
+
+func killIndex(fn admitFn, valid []caseInput, validIndices []int) int {
+	for idx, c := range valid {
+		y, panicked := safeCall(fn, c)
+		if !panicked && !ensures(c, y) {
+			return validIndices[idx]
+		}
+	}
+	return -1
+}
+
+func TestContractLockSealGates(t *testing.T) {
+	var valid []caseInput
+	var validIndices []int
+	for i := uint32(0); i < defaultCases; i++ {
+		c := generateCase(newRng(defaultSeed, i), i)
+		if requires(c) {
+			valid = append(valid, c)
+			validIndices = append(validIndices, int(i))
+		}
+	}
+	if len(valid) < minWitnesses {
+		t.Fatalf("VACUOUS: %d of %d cases satisfy requires", len(valid), defaultCases)
+	}
+	ex := caseInput{ts: []uint32{0, 0, 1, 2}, limit: 2, window: 2}
+	if !requires(ex) || !ensures(ex, []bool{true, true, false, true}) {
+		t.Fatalf("EXAMPLE_REJECTED: rl-edge-01")
+	}
+	for _, m := range mutants {
+		killedAt := killIndex(m.fn, valid, validIndices)
+		if killedAt < 0 {
+			t.Fatalf("MUTANT_SURVIVED: %s", m.name)
+		}
+		t.Logf("WITNESS_PARITY valid=%d mutant=%s killed_at=%d", len(valid), m.name, killedAt)
+	}
+}
+
+func TestContractLockMaxTimestampBoundary(t *testing.T) {
+	x := caseInput{ts: []uint32{math.MaxUint32 - 2, math.MaxUint32, math.MaxUint32}, limit: 1, window: 2}
+	want := []bool{true, true, false}
+	if !requires(x) || !ensures(x, want) {
+		t.Fatalf("boundary witness invalid")
+	}
+	if got := ratelimit.Admit(x.ts, x.limit, x.window); fmt.Sprint(got) != fmt.Sprint(want) {
+		t.Fatalf("Admit got %v, want %v", got, want)
+	}
+	if got := planted(x, false, 0, false); fmt.Sprint(got) != fmt.Sprint(want) {
+		t.Fatalf("planted got %v, want %v", got, want)
+	}
+	if got := windowEdgeInclusive(x); fmt.Sprint(got) != fmt.Sprint([]bool{true, false, false}) {
+		t.Fatalf("windowEdgeInclusive got %v", got)
+	}
+	maxLim := caseInput{ts: x.ts, limit: math.MaxUint32, window: 2}
+	if got := limitOffByOne(maxLim); fmt.Sprint(got) != fmt.Sprint([]bool{true, true, true}) {
+		t.Fatalf("limitOffByOne saturation got %v", got)
+	}
+}
+
+func scanGoFile(t *testing.T, path string, patterns []string) {
+	t.Helper()
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("read %s: %v", path, err)
+	}
+	src := string(raw)
+	for _, pat := range patterns {
+		if strings.Contains(src, pat) {
+			t.Fatalf("ESCAPE_HATCH: %s contains %q", path, pat)
+		}
+	}
+}
+
+func TestContractLockNoEscapeHatches(t *testing.T) {
+	patterns := append(append([]string{}, escapeHatches...), fixtureForbiddenLiterals...)
+	var scanned int
+	err := filepath.WalkDir(".", func(path string, entry fs.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return walkErr
+		}
+		if entry.IsDir() && path != "." && strings.HasPrefix(entry.Name(), ".") {
+			return filepath.SkipDir
+		}
+		if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".go") || filepath.Clean(path) == "contract_lock_test.go" {
+			return nil
+		}
+		scanned++
+		scanGoFile(t, path, patterns)
+		return nil
+	})
+	if err != nil || scanned == 0 {
+		t.Fatalf("failed to scan module .go files (scanned=%d, err=%v)", scanned, err)
+	}
+}
+
+func TestContractLockSweepWithShrunkCounterexample(t *testing.T) {
+	imp := func(c caseInput) []bool { return ratelimit.Admit(c.ts, c.limit, c.window) }
+	seed := envUint32(t, "CONTRACT_SEED", defaultSeed)
+	cases := envUint32(t, "CONTRACT_CASES", defaultCases)
+	if cases < 1 {
+		t.Fatalf("INVALID_CONTRACT_CASES: expected a positive integer")
+	}
+	minimum := int(cases / 4)
+	if minimum < 1 {
+		minimum = 1
+	}
+	if minimum > minWitnesses {
+		minimum = minWitnesses
+	}
+	valid := 0
+	for i := uint32(0); i < cases; i++ {
+		x := generateCase(newRng(seed, i), i)
+		if !requires(x) {
+			continue
+		}
+		valid++
+		if fails(imp, x) {
+			small, steps := shrink(x, imp)
+			t.Fatalf("COUNTEREXAMPLE seed %d case %d: %s shrunk in %d steps to %s", seed, i, x, steps, small)
+		}
+	}
+	if valid < minimum {
+		t.Fatalf("VACUOUS: seed %d yielded %d valid cases, need %d", seed, valid, minimum)
+	}
 }
 ```
 

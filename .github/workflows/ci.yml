@@ -25,3 +25,8 @@ jobs:
 
       - name: Test Measured Repair comparison
         run: python3 -B -m unittest discover -s tests/measured-repair -p 'test_*.py'
+
+      - name: Test execution guardrail skills and contract-lock templates
+        run: |
+          python3 -B -m unittest discover -s tests/guardrail-pack -p 'test_*.py'
+          python3 -B skills/contract-lock-harness/scripts/verify_skill_templates.py

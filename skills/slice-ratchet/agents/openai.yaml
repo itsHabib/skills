@@ -1,0 +1,4 @@
+interface:
+  display_name: "Slice Ratchet"
+  short_description: "Bounded diff budgets and 20-line context checkpoints"
+  default_prompt: "Use $slice-ratchet to execute this work in <=120-line single-seam green slices and write a <=20-line STATE.md checkpoint after each pass."
