@@ -30,3 +30,17 @@ jobs:
         run: |
           python3 -B -m unittest discover -s tests/guardrail-pack -p 'test_*.py'
           python3 -B skills/contract-lock-harness/scripts/verify_skill_templates.py
+
+      - name: Test Rule Lab and specialist decision skills
+        run: python3 -B -m unittest discover -s tests/rule-lab-pack -p 'test_*.py'
+
+      - name: Verify Python 3.9 compatibility on guardrail and Rule Lab suites
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.9'
+      - name: Run Python 3.9 stdlib tests
+        run: |
+          python3 -V
+          python3 -B -m unittest discover -s tests/guardrail-pack -p 'test_*.py'
+          python3 -B -m unittest discover -s tests/rule-lab-pack -p 'test_*.py'
+
