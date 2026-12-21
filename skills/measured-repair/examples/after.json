@@ -1,0 +1,6 @@
+{
+  "simple": true,
+  "trailing_empty": false,
+  "quoted_comma": true,
+  "empty_middle": true
+}
