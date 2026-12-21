@@ -2,6 +2,8 @@
 
 Opinionated dev-workflow skills for [Claude Code](https://claude.com/claude-code).
 
+[Seven portable coding skills](coding/README.md) help you find a bug, check a fix and reuse what worked. Each fits in a chat prompt. Try the optional Python example to see which test broke even as the pass count increased.
+
 ## Install
 
 **Recommended — [skill-sync](https://github.com/itsHabib/skill-sync):**
@@ -34,6 +36,13 @@ Copy individual dirs if you want a subset.
 
 | Skill | What it does |
 |---|---|
+| [`/measured-repair`](skills/measured-repair/SKILL.md) | Compare each test before and after a repair to catch regressions hidden by a higher pass count. |
+| [`/contract-lock-lite`](skills/contract-lock-lite/SKILL.md) | Pin the expected behavior and show that a plausible wrong answer fails the check. |
+| [`/trace-one-case`](skills/trace-one-case/SKILL.md) | Trace a failing example beside a working one to locate the first wrong value. |
+| [`/split-hypotheses`](skills/split-hypotheses/SKILL.md) | Design one observation that distinguishes two possible causes of a bug. |
+| [`/change-representation`](skills/change-representation/SKILL.md) | Find the fact a data model drops when different cases look identical. |
+| [`/tiny-oracle`](skills/tiny-oracle/SKILL.md) | Check a complex algorithm against a simple calculation on small inputs. |
+| [`/learn-from-a-fix`](skills/learn-from-a-fix/SKILL.md) | Turn a verified fix into a reusable example with a near miss and a check. |
 | `/boost` | Unblock engineering, algorithm and research work with focused experiments, side-agent missions and a verified handback; includes questions for steering stuck investigations. |
 | `/plan-work` | Turn an initiative into a vision, milestones, epics and dependency-ordered tasks with acceptance evidence and a concrete first deliverable. |
 | `/first-slice` | Plan a product, its milestones and the first build. Test whether an independent agent can reproduce the result from a public brief. |
