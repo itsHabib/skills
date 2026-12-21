@@ -46,6 +46,7 @@ Copy individual dirs if you want a subset.
 | `/boost` | Unblock engineering, algorithm and research work with focused experiments, side-agent missions and a verified handback; includes questions for steering stuck investigations. |
 | `/plan-work` | Turn an initiative into a vision, milestones, epics and dependency-ordered tasks with acceptance evidence and a concrete first deliverable. |
 | `/first-slice` | Plan a product, its milestones and the first build. Test whether an independent agent can reproduce the result from a public brief. |
+| `/contract-lock-harness` | Seal a small read-only two-key contract (`requires`, `ensures`, seeded property generator, and planted mutants) before dispatching a builder agent, pin its SHA-256 hash in the brief, and verify delivery with an unseen-seed sweep, escape-hatch scan, and shrunk counterexamples (Python, Node, Rust). |
 | `/counterfactual-data-engine` | Instrument multi-step planners, solvers, or decision hosts to log leak-free counterfactual candidate sets, constraint-violation repair pairs, and group-split datasets for specialist models. |
 | `/invariant-cascade-bakeoff` | Design and evaluate constrained decision cascades where deterministic pre/post guards enforce hard invariants and every specialist claim is tested against lookup and tree baselines on end-to-end replay. |
 | `/consensus` | Collect independent proposals and explicit votes in a shared folder across apps and providers; optionally run a bounded Claude/Codex comparison. |
