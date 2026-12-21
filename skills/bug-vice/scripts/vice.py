@@ -79,7 +79,19 @@ def resolve_repo(raw_repo: str) -> Path:
     return cwd
 
 
+def is_git_worktree(cwd: Path) -> bool:
+    proc = subprocess.run(
+        ["git", "rev-parse", "--is-inside-work-tree"],
+        cwd=str(cwd),
+        text=True,
+        capture_output=True,
+    )
+    return proc.returncode == 0 and proc.stdout.strip() == "true"
+
+
 def git_dirty_tracked(cwd: Path) -> tuple[bool, str]:
+    if not is_git_worktree(cwd):
+        return False, ""
     proc = subprocess.run(
         ["git", "status", "--porcelain", "--untracked-files=no"],
         cwd=str(cwd),
@@ -87,7 +99,7 @@ def git_dirty_tracked(cwd: Path) -> tuple[bool, str]:
         capture_output=True,
     )
     if proc.returncode != 0:
-        return False, ""
+        refuse(f"git status failed inside worktree: {proc.stderr.strip()}")
     lines = proc.stdout.strip()
     return bool(lines), lines
 
@@ -102,6 +114,29 @@ def git_head(cwd: Path) -> str:
     if proc.returncode != 0:
         return "no-git"
     return proc.stdout.strip()
+
+
+def verify_baseline_anchor(cwd: Path, state: dict) -> None:
+    raw_repo = state.get("baseline_repo")
+    if not isinstance(raw_repo, str) or not raw_repo.strip():
+        refuse("state file lacks baseline_repo anchor; re-run 'vice.py init'")
+    expected_repo = raw_repo.strip()
+    if str(cwd) != expected_repo:
+        refuse(
+            "repository worktree does not match pinned baseline_repo",
+            baseline_repo=expected_repo,
+            current_repo=str(cwd),
+        )
+    expected_head = str(state.get("baseline_head", "no-git"))
+    if expected_head == "no-git":
+        return
+    current_head = git_head(cwd)
+    if current_head != expected_head:
+        refuse(
+            "git HEAD changed since init; restore baseline commit/branch or re-init",
+            baseline_head=expected_head,
+            current_head=current_head,
+        )
 
 
 def load_state(path: Path) -> dict:
@@ -144,8 +179,41 @@ def evaluate_repeat(hypothesis: str, ruled_out: list[dict], active_trials: list[
     return None
 
 
+def inspect_existing_state(state_path: Path, force: bool, clear_ledger: bool) -> list[dict]:
+    if not state_path.exists():
+        return []
+    existing = load_state(state_path)
+    if not existing.get("resolved", False) and not force:
+        refuse(
+            f"active unresolved vice state exists at {state_path}; resolve, reset, or pass --force",
+            state_file=str(state_path),
+        )
+    if clear_ledger:
+        return []
+    return list(existing.get("ruled_out", []))
+
+
+def validate_baseline_exit(code: int, output: str, timeout: int, allow_timeout: bool) -> None:
+    if code == 0:
+        refuse("reproducer command exited 0 on baseline; pin a failing command first")
+    if code in (126, 127):
+        refuse(
+            f"reproducer command failed to execute (exit {code}); check command path and permissions",
+            exit_code=code,
+            tail=output.splitlines()[-8:],
+        )
+    if code == 124 and not allow_timeout:
+        refuse(
+            f"reproducer command timed out after {timeout}s (exit 124); pass --allow-timeout to pin a hang",
+            exit_code=code,
+            tail=output.splitlines()[-8:],
+        )
+
+
 def cmd_init(args: argparse.Namespace) -> int:
     cwd = resolve_repo(args.repo)
+    state_path = (cwd / args.state).resolve()
+    preserved_ruled_out = inspect_existing_state(state_path, args.force, args.clear_ledger)
     dirty, status_lines = git_dirty_tracked(cwd)
     if dirty and not args.allow_dirty:
         refuse(
@@ -153,20 +221,19 @@ def cmd_init(args: argparse.Namespace) -> int:
             dirty_files=status_lines.splitlines(),
         )
     code, output = run_shell(args.cmd, cwd, args.timeout)
-    if code == 0:
-        refuse("reproducer command exited 0 on baseline; pin a failing command first")
-    state_path = (cwd / args.state).resolve()
+    validate_baseline_exit(code, output, args.timeout, args.allow_timeout)
     state = {
         "allow_dirty": bool(args.allow_dirty),
         "baseline_exit_code": code,
         "baseline_head": git_head(cwd),
+        "baseline_repo": str(cwd),
         "baseline_signature": signature_of(code, output),
         "created_at": utc_now(),
         "last_hypothesis": "",
         "max_strikes": 2,
         "repro_cmd": args.cmd,
         "resolved": False,
-        "ruled_out": [],
+        "ruled_out": preserved_ruled_out,
         "strikes": 0,
         "timeout": args.timeout,
         "trial_hypotheses": [],
@@ -180,6 +247,7 @@ def cmd_try(args: argparse.Namespace) -> int:
     cwd = resolve_repo(args.repo)
     state_path = (cwd / args.state).resolve()
     state = load_state(state_path)
+    verify_baseline_anchor(cwd, state)
     max_strikes = int(state.get("max_strikes", 2))
     if int(state.get("strikes", 0)) >= max_strikes:
         refuse(
@@ -244,28 +312,47 @@ def cmd_try(args: argparse.Namespace) -> int:
     )
 
 
-def revert_tracked(cwd: Path, state: dict) -> None:
+def revert_tracked(cwd: Path, state: dict, state_path: Path | None = None) -> str | None:
+    verify_baseline_anchor(cwd, state)
     if state.get("allow_dirty", False):
         refuse("--revert cannot be used when initialized with --allow-dirty; revert your edits manually")
     if state.get("baseline_head") == "no-git":
         refuse("--revert requires a git repository with at least one commit")
+    backup_patch: str | None = None
+    if state_path is not None:
+        diff_proc = subprocess.run(
+            ["git", "diff", "--binary", "--no-ext-diff", "--no-color", "HEAD"],
+            cwd=str(cwd),
+            capture_output=True,
+        )
+        if diff_proc.returncode != 0:
+            err_msg = decode_stream(diff_proc.stderr).strip()
+            refuse(f"git diff --binary HEAD failed: {err_msg}")
+        if diff_proc.stdout:
+            patch_path = state_path.parent / "vice-last-revert.patch"
+            patch_path.parent.mkdir(parents=True, exist_ok=True)
+            patch_path.write_bytes(diff_proc.stdout)
+            backup_patch = str(patch_path)
     reset_proc = subprocess.run(["git", "reset", "-q", "HEAD", "--", "."], cwd=str(cwd), text=True, capture_output=True)
     if reset_proc.returncode != 0:
         refuse(f"git reset failed: {reset_proc.stderr.strip()}")
     chk_proc = subprocess.run(["git", "checkout", "--", "."], cwd=str(cwd), text=True, capture_output=True)
     if chk_proc.returncode != 0:
         refuse(f"git checkout failed: {chk_proc.stderr.strip()}")
+    return backup_patch
 
 
 def cmd_reset(args: argparse.Namespace) -> int:
     cwd = resolve_repo(args.repo)
     state_path = (cwd / args.state).resolve()
     state = load_state(state_path)
+    verify_baseline_anchor(cwd, state)
+    if state.get("resolved", False):
+        refuse("vice state is already resolved; nothing to reset")
     learned = args.learned.strip()
     if not learned:
         refuse("--learned must record what was falsified in one line")
-    if args.revert:
-        revert_tracked(cwd, state)
+    backup_patch = revert_tracked(cwd, state, state_path) if args.revert else None
     dirty, status_lines = git_dirty_tracked(cwd)
     if dirty and not state.get("allow_dirty", False):
         refuse(
@@ -288,15 +375,15 @@ def cmd_reset(args: argparse.Namespace) -> int:
     state["last_hypothesis"] = ""
     state["trial_hypotheses"] = []
     save_state(state_path, state)
-    return emit(
-        {
-            "status": "reset_clean",
-            "ledger": str(ledger),
-            "ruled_out_count": len(state.get("ruled_out", [])),
-            "strikes": 0,
-        },
-        0,
-    )
+    payload: dict[str, object] = {
+        "status": "reset_clean",
+        "ledger": str(ledger),
+        "ruled_out_count": len(state.get("ruled_out", [])),
+        "strikes": 0,
+    }
+    if backup_patch is not None:
+        payload["backup_patch"] = backup_patch
+    return emit(payload, 0)
 
 
 def cmd_status(args: argparse.Namespace) -> int:
@@ -315,6 +402,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_init.add_argument("--state", default=".scratch/vice.json", help="State JSON path")
     p_init.add_argument("--timeout", type=int, default=30, help="Command timeout in seconds")
     p_init.add_argument("--allow-dirty", action="store_true", help="Allow dirty tracked baseline")
+    p_init.add_argument("--allow-timeout", action="store_true", help="Allow exit 124 timeout as baseline failure")
+    p_init.add_argument("--force", action="store_true", help="Overwrite active unresolved vice state")
+    p_init.add_argument("--clear-ledger", action="store_true", help="Clear preserved ruled_out entries on re-init")
     p_init.set_defaults(func=cmd_init)
 
     p_try = sub.add_parser("try", help="Evaluate one falsifiable hypothesis against the pinned repro")

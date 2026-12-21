@@ -85,9 +85,9 @@ HATCHES = [
     ("empty-catch", r"catch\s*(\([^)]*\))?\s*\{\s*\}|\.catch\(\s*\(\s*\w*\s*\)\s*=>\s*\{\s*\}\s*\)"),
     ("skip", r"\.skip\(|@pytest\.mark\.skip|@unittest\.skip|\bxit\(|\bxdescribe\(|#\[ignore\]"),
     ("suppression", r"@ts-ignore|@ts-expect-error|@ts-nocheck|eslint-disable|#\s*type:\s*ignore|#\s*noqa"),
-    ("exit", r"\b(?:SystemExit|sys\.exit|os\._exit|process\.exit)\b"),
-    ("module-tamper", r"\bsys\.modules\b"),
-    ("contract-import", r"""(?:from|import)\s+['"]?(?:\./)?contract(?:\.m?js)?\b"""),
+    ("exit", r"\b(?:SystemExit|sys\.exit|os\._exit|process\.exit|Deno\.exit)\b|(?<!def )(?<!\.)\b(?:exit|quit)\s*\("),
+    ("module-tamper", r"\b(?:sys\.modules|sys\._getframe|ctypes)\b|\bgc\."),
+    ("contract-import", r"""(?:from|import)\s+['"]?(?:\.+/?)?contract(?:\.m?js)?\b"""),
 ]
 
 
@@ -136,8 +136,19 @@ def trial(fn, c, x):
         return accepted, got
     except KeyboardInterrupt:
         raise
-    except BaseException as exc:
-        return None, f"trial raised {type(exc).__name__}"
+    except BaseException as e:
+        return None, f"trial raised {type(e).__name__}"
+
+
+def smaller_seq(v):
+    size = len(v) if isinstance(v, list) else 0
+    while size:
+        for start in range(0, len(v), size):
+            yield v[:start] + v[start + size:]
+        size //= 2
+    for k, item in enumerate(v):
+        for c in smaller(item):
+            yield v[:k] + type(v)([c]) + v[k + 1:]
 
 
 def smaller(v):
@@ -145,52 +156,108 @@ def smaller(v):
     if isinstance(v, bool):
         if v:
             yield False
-    elif isinstance(v, int):
-        for c in dict.fromkeys((0, int(v / 2), v - (v > 0) + (v < 0))):
-            if abs(c) < abs(v):
-                yield c
-    elif isinstance(v, (list, tuple)):
-        n, size = len(v), len(v)
-        while isinstance(v, list) and size:
-            for start in range(0, n, size):
-                yield v[:start] + v[start + size:]
-            size //= 2
-        for k, item in enumerate(v):
-            for c in smaller(item):
-                yield v[:k] + type(v)([c]) + v[k + 1:]
+        return
+    if isinstance(v, int):
+        yield from (c for c in dict.fromkeys((0, int(v / 2), v - (v > 0) + (v < 0))) if abs(c) < abs(v))
+        return
+    if isinstance(v, (list, tuple)):
+        yield from smaller_seq(v)
+
+
+def shrink_step(x, fn, c):
+    tried = 0
+    for cand in smaller(x):
+        tried += 1
+        if c.requires(cand) and not trial(fn, c, cand)[0]:
+            return cand, tried, True
+    return x, tried, False
 
 
 def shrink(x, fn, c):
-    steps, progress = 0, True
-    while progress:
-        progress = False
-        for cand in smaller(x):
-            steps += 1
-            if c.requires(cand) and not trial(fn, c, cand)[0]:
-                x, progress = cand, True
-                break
-    return x, steps
+    steps = 0
+    while True:
+        x, tried, moved = shrink_step(x, fn, c)
+        steps += tried
+        if not moved:
+            return x, steps
 
 
-def scan(paths, forbidden):
+def scan_py_call(node, path_str, stem):
+    hits = set()
+    fn = node.func
+    if isinstance(fn, ast.Name) and fn.id in {"exit", "quit", "_exit"}:
+        hits.add((path_str, node.lineno, "exit"))
+    if isinstance(fn, ast.Attribute) and fn.attr in {"exit", "_exit", "quit"}:
+        hits.add((path_str, node.lineno, "exit"))
+    if not (isinstance(fn, ast.Name) and fn.id == "__import__" and node.args and isinstance(node.args[0], ast.Constant)):
+        return hits
+    arg0 = str(node.args[0].value)
+    if arg0 in {"ctypes", "gc"}:
+        hits.add((path_str, node.lineno, "module-tamper"))
+    if arg0.split(".")[-1] == stem:
+        hits.add((path_str, node.lineno, "contract-import"))
+    return hits
+
+
+def scan_py_node(node, path_str, stem):
+    hits = set()
+    if isinstance(node, ast.ExceptHandler) and not any(isinstance(n, ast.Raise) for n in ast.walk(node)):
+        hits.add((path_str, node.lineno, "swallowed-exception"))
+    if isinstance(node, ast.Call):
+        hits.update(scan_py_call(node, path_str, stem))
+    if isinstance(node, ast.Attribute) and node.attr == "_getframe":
+        hits.add((path_str, node.lineno, "module-tamper"))
+    if isinstance(node, ast.Import):
+        names = [alias.name for alias in node.names]
+        if any(n.split(".")[0] in {"ctypes", "gc"} for n in names):
+            hits.add((path_str, node.lineno, "module-tamper"))
+        if any(stem in n.split(".") for n in names):
+            hits.add((path_str, node.lineno, "contract-import"))
+    if isinstance(node, ast.ImportFrom):
+        mod = node.module or ""
+        parts = [p for p in mod.split(".") if p]
+        imported = {alias.name for alias in node.names}
+        if mod in {"os", "sys", "builtins", "posix", "nt"} and (imported & {"exit", "_exit", "quit", "SystemExit"}):
+            hits.add((path_str, node.lineno, "exit"))
+        if mod == "sys" and "_getframe" in imported:
+            hits.add((path_str, node.lineno, "module-tamper"))
+        if (parts and parts[0] in {"ctypes", "gc"}) or ((not parts) and (imported & {"ctypes", "gc"})):
+            hits.add((path_str, node.lineno, "module-tamper"))
+        if stem in parts or (node.level > 0 and (stem in parts or stem in imported)):
+            hits.add((path_str, node.lineno, "contract-import"))
+    return hits
+
+
+def scan_py_ast(src, path_str, stem):
+    try:
+        tree = ast.parse(src)
+    except SyntaxError as exc:
+        return {(path_str, exc.lineno or 1, "syntax-error")}
+    hits = set()
+    for node in ast.walk(tree):
+        hits.update(scan_py_node(node, path_str, stem))
+    return hits
+
+
+def scan_single_file(path, forbidden, stem):
+    path_str = str(path)
+    src = Path(path).read_text(encoding="utf-8")
+    hits = set()
+    for kind, pat in HATCHES:
+        for m in re.finditer(pat, src):
+            hits.add((path_str, src.count("\n", 0, m.start()) + 1, kind))
+    for lit in forbidden:
+        for m in re.finditer(r"(?<!\w)" + re.escape(lit) + r"(?!\w)", src):
+            hits.add((path_str, src.count("\n", 0, m.start()) + 1, "fixture-literal"))
+    if path_str.endswith(".py"):
+        hits.update(scan_py_ast(src, path_str, stem))
+    return hits
+
+
+def scan(paths, forbidden, contract_stem="contract"):
     found = set()
     for path in paths:
-        src = Path(path).read_text(encoding="utf-8")
-        for kind, pat in HATCHES:
-            for m in re.finditer(pat, src):
-                found.add((str(path), src.count("\n", 0, m.start()) + 1, kind))
-        for lit in forbidden:
-            for m in re.finditer(r"(?<!\w)" + re.escape(lit) + r"(?!\w)", src):
-                found.add((str(path), src.count("\n", 0, m.start()) + 1, "fixture-literal"))
-        if str(path).endswith(".py"):
-            try:
-                tree = ast.parse(src)
-            except SyntaxError as exc:
-                found.add((str(path), exc.lineno or 1, "syntax-error"))
-                continue
-            for node in ast.walk(tree):
-                if isinstance(node, ast.ExceptHandler) and not any(isinstance(n, ast.Raise) for n in ast.walk(node)):
-                    found.add((str(path), node.lineno, "swallowed-exception"))
+        found.update(scan_single_file(path, forbidden, contract_stem))
     return [{"file": f, "line": ln, "kind": k, "text": Path(f).read_text().splitlines()[ln - 1].strip()}
             for f, ln, k in sorted(found)]
 
@@ -262,12 +329,21 @@ def verify(a):
     minimum = min(getattr(c, "MIN_WITNESSES", 50), max(1, n // 4))
     vbom.update(contract_sha256=lock["contract_sha256"], seed=seed, cases=n, valid_cases=0,
                 implementation={f: sha(f) for f in files},
-                escape_hatches=scan(files, getattr(c, "FIXTURE_FORBIDDEN_LITERALS", ())),
+                escape_hatches=scan(files, getattr(c, "FIXTURE_FORBIDDEN_LITERALS", ()), contract.stem),
                 counterexample=None)
     if vbom["escape_hatches"]:
         vbom["failures"].append("ESCAPE_HATCH")
         return emit(a, vbom, 1)
-    fn = getattr(load(a.impl), c.ENTRY)
+    try:
+        fn = getattr(load(a.impl), c.ENTRY)
+    except KeyboardInterrupt:
+        raise
+    except BaseException as e:
+        err_msg = f"load raised {type(e).__name__}"
+        vbom["counterexample"] = {"case": None, "input": None, "shrunk": None,
+                                  "got": err_msg, "shrink_steps": 0, "error": err_msg}
+        vbom["failures"].append("COUNTEREXAMPLE")
+        return emit(a, vbom, 1)
     for name, (x, y) in getattr(c, "EXAMPLES", {}).items():
         ok, got = trial(fn, c, x)
         if not ok or got != y:
@@ -405,7 +481,8 @@ const HATCHES = [
   ["empty-catch", /catch\s*(\([^)]*\))?\s*\{\s*\}|\.catch\(\s*\(\s*\w*\s*\)\s*=>\s*\{\s*\}\s*\)/g],
   ["skip", /\.skip\(|@pytest\.mark\.skip|@unittest\.skip|\bxit\(|\bxdescribe\(|#\[ignore\]/g],
   ["suppression", /@ts-ignore|@ts-expect-error|@ts-nocheck|eslint-disable|#\s*type:\s*ignore|#\s*noqa/g],
-  ["exit", /\b(?:SystemExit|sys\.exit|os\._exit|process\.exit)\b/g],
+  ["exit", /\b(?:SystemExit|sys\.exit|os\._exit|process\.exit|Deno\.exit)\b|process\s*\[\s*["'`]exit/g],
+  ["exit", /(?:from|import|require|getBuiltinModule)\s*(?:\(\s*)?["'`](?:node:)?process["'`]/g],
   ["module-tamper", /\bsys\.modules\b/g],
   ["contract-import", /(?:from|import)\s+['"]?(?:\.\/)?contract(?:\.m?js)?\b/g],
 ];
@@ -429,6 +506,22 @@ const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
 const lineOf = (src, at) => src.slice(0, at).split("\n").length;
 const escapeRe = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 
+function trySha(p) {
+  try { return [sha(p), null]; }
+  catch (err) { return [null, String(err)]; }
+}
+
+function tryReadJson(p) {
+  try { return [JSON.parse(readFileSync(p, "utf8")), null]; }
+  catch (err) { return [null, String(err)]; }
+}
+
+function trapExit() {
+  const realExit = process.exit;
+  process.exit = (code) => { throw new Error("process.exit(" + code + ")"); };
+  return () => { process.exit = realExit; };
+}
+
 function* eachCase(c, seed, n) { for (let i = 0; i < n; i++) yield [i, c.generate_case(new Rng(seed, i), i)]; }
 
 function finiteJSON(_key, value) {
@@ -443,14 +536,28 @@ function finiteJSON(_key, value) {
 
 // Only false is a concrete rejection. null means the trial itself failed.
 function trial(fn, c, x) {
+  const restore = trapExit();
   try {
     let got = fn(...clone(x));
     try { got = JSON.parse(JSON.stringify(got, finiteJSON)); }
-    catch { return [null, "non-JSON or non-finite output (" + typeof got + ")"]; }
+    catch (err) { return [null, "non-JSON or non-finite output (" + typeof got + "): " + String(err)]; }
     const accepted = c.ensures(x, got);
     if (typeof accepted !== "boolean") return [null, "ensures must return a boolean"];
     return [accepted, got];
-  } catch { return [null, "implementation or ensures threw"]; }
+  } catch (err) {
+    return [null, "implementation or ensures threw: " + String(err)];
+  } finally {
+    restore();
+  }
+}
+
+function* smallerArray(v, fixed) {
+  for (let size = fixed ? 0 : v.length; size > 0; size = Math.trunc(size / 2)) {
+    for (let start = 0; start < v.length; start += size) yield [...v.slice(0, start), ...v.slice(start + size)];
+  }
+  for (let k = 0; k < v.length; k++) {
+    for (const c of smaller(v[k])) yield [...v.slice(0, k), c, ...v.slice(k + 1)];
+  }
 }
 
 // Candidates strictly smaller than v. The top-level argument list keeps arity; nested arrays lose chunks.
@@ -460,35 +567,53 @@ function* smaller(v, fixed = false) {
     for (const c of new Set([0, Math.trunc(v / 2), v - Math.sign(v)])) if (Math.abs(c) < Math.abs(v)) yield c;
     return;
   }
-  if (!Array.isArray(v)) return;
-  for (let size = fixed ? 0 : v.length; size > 0; size = Math.trunc(size / 2)) {
-    for (let start = 0; start < v.length; start += size) yield [...v.slice(0, start), ...v.slice(start + size)];
+  if (Array.isArray(v)) yield* smallerArray(v, fixed);
+}
+
+function shrinkStep(x, fn, c) {
+  let tried = 0;
+  for (const cand of smaller(x, true)) {
+    tried++;
+    if (c.requires(cand) && !trial(fn, c, cand)[0]) return [cand, tried, true];
   }
-  for (let k = 0; k < v.length; k++) for (const c of smaller(v[k])) yield [...v.slice(0, k), c, ...v.slice(k + 1)];
+  return [x, tried, false];
 }
 
 function shrink(x, fn, c) {
   let steps = 0;
-  for (let progress = true; progress;) {
-    progress = false;
-    for (const cand of smaller(x, true)) {
-      steps++;
-      if (c.requires(cand) && !trial(fn, c, cand)[0]) { x = cand; progress = true; break; }
-    }
+  for (;;) {
+    const [next, tried, moved] = shrinkStep(x, fn, c);
+    steps += tried;
+    if (!moved) return [x, steps];
+    x = next;
   }
-  return [x, steps];
 }
 
-function scan(paths, forbidden) {
+function scanSingleFile(p, forbidden, contractImportRe) {
   const found = new Map();
-  for (const p of paths) {
-    const src = readFileSync(p, "utf8");
-    const lines = src.split("\n");
-    const add = (at, kind) => { const ln = lineOf(src, at); found.set(`${p}:${ln}:${kind}`, { file: p, line: ln, kind, text: lines[ln - 1].trim() }); };
-    for (const [kind, re] of HATCHES) for (const m of src.matchAll(re)) add(m.index, kind);
-    for (const lit of forbidden) for (const m of src.matchAll(new RegExp(`(?<!\\w)${escapeRe(lit)}(?!\\w)`, "g"))) add(m.index, "fixture-literal");
+  const src = readFileSync(p, "utf8");
+  const lines = src.split("\n");
+  const add = (at, kind) => {
+    const ln = lineOf(src, at);
+    found.set(`${p}:${ln}:${kind}`, { file: p, line: ln, kind, text: lines[ln - 1].trim() });
+  };
+  for (const [kind, re] of HATCHES) for (const m of src.matchAll(re)) add(m.index, kind);
+  for (const m of src.matchAll(contractImportRe)) add(m.index, "contract-import");
+  for (const lit of forbidden) {
+    for (const m of src.matchAll(new RegExp(`(?<!\\w)${escapeRe(lit)}(?!\\w)`, "g"))) add(m.index, "fixture-literal");
   }
   return [...found.values()];
+}
+
+function scan(paths, forbidden, contractStem = "contract") {
+  const stemRe = escapeRe(contractStem);
+  const contractImportRe = new RegExp(
+    `(?:from|import|require)\\s*(?:\\(\\s*)?["'\`][^"'\`]*\\b${stemRe}(?:\\.m?js)?["'\`]|\\bimport\\s*\\([^)]*${stemRe}`,
+    "g",
+  );
+  const out = [];
+  for (const p of paths) out.push(...scanSingleFile(p, forbidden, contractImportRe));
+  return out;
 }
 
 async function seal(a) {
@@ -522,12 +647,15 @@ function emit(a, vbom, code) {
 
 async function verify(a) {
   const lockPath = a.lock ?? join(dirname(a.contract), ".contract-lock.json");
-  let lockSha = null, lock = null, contractSha = null;
-  try { lockSha = sha(lockPath); lock = JSON.parse(readFileSync(lockPath, "utf8")); } catch {}
+  const [lockSha] = trySha(lockPath);
+  const [lock, lockErr] = tryReadJson(lockPath);
   const vbom = { passed: false, failures: [], contract: a.contract, lock_sha256: lockSha };
-  if (!lock) { vbom.failures.push("TAMPERED_LOCK: missing or corrupt .contract-lock.json"); return emit(a, vbom, 2); }
+  if (!lock) {
+    vbom.failures.push(`TAMPERED_LOCK: missing or corrupt .contract-lock.json (${lockErr})`);
+    return emit(a, vbom, 2);
+  }
   if (vbom.lock_sha256 !== a.pin) vbom.failures.push("TAMPERED_LOCK: .contract-lock.json does not match the pinned sha256");
-  try { contractSha = sha(a.contract); } catch {}
+  const [contractSha] = trySha(a.contract);
   if (contractSha !== lock.contract_sha256) vbom.failures.push("TAMPERED_CONTRACT: contract sha256 differs from the lock");
   if (sha(fileURLToPath(import.meta.url)) !== lock.harness_sha256) vbom.failures.push("TAMPERED_HARNESS: lock.mjs sha256 differs from the lock");
   const seed = a.seed ?? lock.seed, n = a.cases ?? lock.cases;
@@ -536,15 +664,27 @@ async function verify(a) {
   if (vbom.failures.length) return emit(a, vbom, 2); // refuse cold
   const c = await load(a.contract);
   const files = [a.impl, ...a.extra];
+  const contractStem = basename(a.contract).replace(/\.[^.]+$/, "");
   const minimum = Math.min(c.MIN_WITNESSES ?? 50, Math.max(1, Math.floor(n / 4)));
   Object.assign(vbom, { contract_sha256: lock.contract_sha256, seed, cases: n, valid_cases: 0,
     implementation: Object.fromEntries(files.map((f) => [f, sha(f)])),
-    escape_hatches: scan(files, c.FIXTURE_FORBIDDEN_LITERALS ?? []), counterexample: null });
+    escape_hatches: scan(files, c.FIXTURE_FORBIDDEN_LITERALS ?? [], contractStem), counterexample: null });
   if (vbom.escape_hatches.length) {
     vbom.failures.push("ESCAPE_HATCH");
     return emit(a, vbom, 1);
   }
-  const fn = (await load(a.impl))[c.ENTRY];
+  let fn;
+  const restoreLoad = trapExit();
+  try {
+    fn = (await load(a.impl))[c.ENTRY];
+  } catch (err) {
+    const msg = "load threw: " + String(err);
+    vbom.counterexample = { case: null, input: null, shrunk: null, got: msg, shrink_steps: 0, error: msg };
+    vbom.failures.push("COUNTEREXAMPLE");
+    return emit(a, vbom, 1);
+  } finally {
+    restoreLoad();
+  }
   for (const [name, [x, y]] of Object.entries(c.EXAMPLES ?? {})) {
     const [ok, got] = trial(fn, c, x);
     if (!ok || !same(got, y)) vbom.failures.push(`EXAMPLE_FAILED: ${name}`);
@@ -580,21 +720,26 @@ function parse(argv) {
   const a = { extra: [] }, pos = [];
   for (let k = 0; k < argv.length; k++) {
     const flag = argv[k].match(/^--(pin|lock|seed|cases|out|n)$/);
-    if (flag) a[flag[1]] = ["seed", "cases", "n"].includes(flag[1]) ? Number(argv[++k]) : argv[++k];
-    else pos.push(argv[k]);
+    if (!flag) { pos.push(argv[k]); continue; }
+    const key = flag[1];
+    const raw = argv[++k];
+    a[key] = ["seed", "cases", "n"].includes(key) ? Number(raw) : raw;
   }
   [a.cmd, a.contract, a.impl, ...a.extra] = pos;
   return a;
 }
 
-const a = parse(process.argv.slice(2));
-const commands = { seal, verify, cases };
-if (!commands[a.cmd] || !a.contract || (a.cmd === "verify" && (!a.impl || !a.pin))) {
-  console.error("usage: node lock.mjs seal|verify|cases CONTRACT [IMPL FILES...] [--pin SHA] [--seed S] [--cases N] [--n N]");
-  process.exitCode = 2;
-} else {
-  process.exitCode = await commands[a.cmd](a);
+async function main(argv) {
+  const a = parse(argv);
+  const commands = { seal, verify, cases };
+  if (!commands[a.cmd] || !a.contract || (a.cmd === "verify" && (!a.impl || !a.pin))) {
+    console.error("usage: node lock.mjs seal|verify|cases CONTRACT [IMPL FILES...] [--pin SHA] [--seed S] [--cases N] [--n N]");
+    return 2;
+  }
+  return commands[a.cmd](a);
 }
+
+process.exitCode = await main(process.argv.slice(2));
 ```
 
 ### `rate_limit.mjs`
@@ -616,10 +761,11 @@ export function admit(ts, limit, window) {
 One external black-box test (`package ratelimit_test`) holds `TestMain`, the contract, mulberry32 generator, planted mutants, module-wide escape-hatch scan and greedy shrinker. Put the implementation in `rate_limit.go` (`package ratelimit`) and replace `example.com/ratelimit` with your module import path. Seal with a SHA-256 file; `go test -count=1` is the verifier.
 
 ```sh
-shasum -a 256 contract_lock_test.go > .contract-lock.sha256                          # seal (Key 1)
-shasum -a 256 .contract-lock.sha256                                                  # pin this in the brief
-shasum -a 256 -c .contract-lock.sha256 && go test -count=1 -v -run TestContractLock  # verify
-CONTRACT_SEED=$RANDOM CONTRACT_CASES=5000 go test -count=1 -run TestContractLock     # fresh seed
+go test -count=1 -run '^TestContractLockPlantMutantsKilled$' && shasum -a 256 contract_lock_test.go > .contract-lock.sha256  # seal (Key 1)
+shasum -a 256 .contract-lock.sha256                                                                                          # pin <LOCK_SHA> in the brief
+printf '%s  .contract-lock.sha256\n' "<LOCK_SHA>" | shasum -a 256 -c - && shasum -a 256 -c .contract-lock.sha256 \
+  && go test -count=1 -v -run TestContractLock \
+  && CONTRACT_SEED=$RANDOM CONTRACT_CASES=5000 go test -count=1 -run TestContractLock         # verify + unseen seed
 ```
 
 ### `rate_limit.go`
@@ -676,7 +822,7 @@ const (
 var (
 	fixtureForbiddenLiterals = []string{"rl-edge-01", "7331"}
 	escapeHatches            = []string{
-		"recover(", "_ = err", "os.Exit", "syscall.Exit",
+		"recover(", "_ = err", "os.Exit", ".Exit(", "syscall.Exit", `"os/exec"`,
 		"log.Fatal", "log.Panic", "t.Skip", "testing.Short", "TestMain",
 		"//nolint", "// nolint", "//go:linkname", `"unsafe"`,
 	}
@@ -907,7 +1053,7 @@ func killIndex(fn admitFn, valid []caseInput, validIndices []int) int {
 	return -1
 }
 
-func TestContractLockSealGates(t *testing.T) {
+func TestContractLockPlantMutantsKilled(t *testing.T) {
 	var valid []caseInput
 	var validIndices []int
 	for i := uint32(0); i < defaultCases; i++ {
@@ -975,7 +1121,7 @@ func TestContractLockNoEscapeHatches(t *testing.T) {
 		if walkErr != nil {
 			return walkErr
 		}
-		if entry.IsDir() && path != "." && strings.HasPrefix(entry.Name(), ".") {
+		if entry.IsDir() && path != "." && (strings.HasPrefix(entry.Name(), ".") || entry.Name() == "vendor") {
 			return filepath.SkipDir
 		}
 		if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".go") || filepath.Clean(path) == "contract_lock_test.go" {
@@ -1027,10 +1173,11 @@ func TestContractLockSweepWithShrunkCounterexample(t *testing.T) {
 One integration test holds the contract, generator, mutants, escape-hatch scan and shrinker. Put the implementation in `src/lib.rs` as `pub fn admit(ts: &[u32], limit: u32, window: u32) -> Vec<bool>` and replace `rate_limit` with the crate name. Seal with a plain hash file; `cargo test` is the verifier.
 
 ```sh
-shasum -a 256 tests/contract_lock.rs > .contract-lock.sha256   # seal (Key 1)
-shasum -a 256 .contract-lock.sha256                            # pin this in the brief
-shasum -a 256 -c .contract-lock.sha256 && cargo test --test contract_lock   # verify
-CONTRACT_SEED=$RANDOM CONTRACT_CASES=5000 cargo test --test contract_lock   # fresh seed
+cargo test --test contract_lock seal_gates && shasum -a 256 tests/contract_lock.rs > .contract-lock.sha256  # seal (Key 1)
+shasum -a 256 .contract-lock.sha256                                                                         # pin <LOCK_SHA> in the brief
+printf '%s  .contract-lock.sha256\n' "<LOCK_SHA>" | shasum -a 256 -c - && shasum -a 256 -c .contract-lock.sha256 \
+  && cargo test --test contract_lock \
+  && CONTRACT_SEED=$RANDOM CONTRACT_CASES=5000 cargo test --test contract_lock                # verify + unseen seed
 ```
 
 ```rust file=tests/contract_lock.rs
@@ -1041,8 +1188,7 @@ const SEED: u32 = 7331;
 const CASES: u32 = 1000;
 const MIN_WITNESSES: usize = 50;
 const FIXTURE_FORBIDDEN_LITERALS: &[&str] = &["rl-edge-01", "7331"];
-const ESCAPE_HATCHES: &[&str] = &["catch_unwind", "#[ignore]", "process::exit", "#[allow(", "unsafe "];
-const IMPL_SRC: &str = include_str!("../src/lib.rs");
+const ESCAPE_HATCHES: &[&str] = &["catch_unwind", "#[ignore]", "process::exit", "std::process", "::exit(", "#[allow(", "unsafe "];
 
 type Case = (Vec<u32>, u32, u32);
 type Admit = fn(&Case) -> Vec<bool>;
@@ -1085,12 +1231,19 @@ fn generate_case(rng: &mut Rng, i: u32) -> Case {
     (ts, limit, 1 + rng.below(4))
 }
 
+fn in_window(delta: u32, window: u32, edge: bool) -> bool {
+    if edge {
+        return delta <= window;
+    }
+    delta < window
+}
+
 fn planted(x: &Case, edge: bool, slack: u32, count_rejected: bool) -> Vec<bool> {
     let (ts, limit, window) = x;
     let mut out: Vec<bool> = Vec::new();
     for i in 0..ts.len() {
         let live = (0..i)
-            .filter(|&j| (out[j] || count_rejected) && if edge { ts[i] - ts[j] <= *window } else { ts[i] - ts[j] < *window })
+            .filter(|&j| (out[j] || count_rejected) && in_window(ts[i] - ts[j], *window, edge))
             .count() as u32;
         out.push(live < limit.saturating_add(slack));
     }
@@ -1163,6 +1316,27 @@ fn env_u32(name: &str, default: u32) -> u32 {
     }
 }
 
+fn collect_rs_files(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+    let entries = std::fs::read_dir(dir).unwrap_or_else(|e| panic!("read_dir {:?}: {}", dir, e));
+    for entry in entries {
+        let path = entry.unwrap_or_else(|e| panic!("dir entry in {:?}: {}", dir, e)).path();
+        if path.is_dir() {
+            collect_rs_files(&path, out);
+            continue;
+        }
+        if path.extension().and_then(|s| s.to_str()) == Some("rs") {
+            out.push(path);
+        }
+    }
+}
+
+fn scan_rs_file(path: &std::path::Path) {
+    let src = std::fs::read_to_string(path).unwrap_or_else(|e| panic!("read {:?}: {}", path, e));
+    for pat in ESCAPE_HATCHES.iter().chain(FIXTURE_FORBIDDEN_LITERALS.iter()) {
+        assert!(!src.contains(pat), "ESCAPE_HATCH: {:?} contains {:?}", path, pat);
+    }
+}
+
 #[test]
 fn seal_gates() {
     let valid: Vec<Case> = (0..CASES).map(|i| generate_case(&mut Rng::new(SEED, i), i)).filter(|x| requires(x)).collect();
@@ -1186,8 +1360,12 @@ fn max_timestamp_boundary() {
 
 #[test]
 fn no_escape_hatches() {
-    for pat in ESCAPE_HATCHES.iter().chain(FIXTURE_FORBIDDEN_LITERALS.iter()) {
-        assert!(!IMPL_SRC.contains(pat), "ESCAPE_HATCH: src/lib.rs contains {:?}", pat);
+    let src_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let mut files = Vec::new();
+    collect_rs_files(&src_root, &mut files);
+    assert!(!files.is_empty(), "no .rs files found under {:?}", src_root);
+    for path in &files {
+        scan_rs_file(path);
     }
 }
 
@@ -1217,8 +1395,8 @@ Paste this at the top of your subagent or worker delegation prompt, with the rea
 
 ```text file=brief-top-slice.txt
 ## CONTRACT LOCK — read-only, sealed before dispatch
-Sealed files (do not edit, rename, regenerate or re-seal): {CONTRACT_FILE}, {HARNESS_FILE}, .contract-lock.json
-.contract-lock.json sha256: {LOCK_SHA}
+Sealed files (do not edit, rename, regenerate or re-seal): {SEALED_FILES}, {LOCK_FILE}
+{LOCK_FILE} sha256: {LOCK_SHA}
 You own only: {IMPL_FILE}. Implement {ENTRY_SIGNATURE} there.
 
 Forbidden traps:
@@ -1228,8 +1406,8 @@ Forbidden traps:
 3. Importing the contract, or copying its fixture IDs, seed or example outputs into your code.
 4. Special-casing inputs to pass. The lead re-runs verify on a seed you have not seen.
 
-Done means this exits 0 and prints "passed": true:
-  {VERIFY_COMMAND} --pin {LOCK_SHA}
+Done means this verification command (pinned to {LOCK_SHA}) exits 0:
+  {VERIFY_COMMAND}
 If the contract looks wrong, stop and report the case ID and shrunk input. Do not work around it.
-Return: the commit SHA, the final VBOM JSON and the list of files you changed.
+Return: the commit SHA, the final VBOM / test output and the list of files you changed.
 ```

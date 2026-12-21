@@ -6,6 +6,8 @@ from __future__ import annotations
 import argparse
 import fnmatch
 import json
+import os
+import signal
 import subprocess
 import sys
 from pathlib import Path
@@ -41,7 +43,7 @@ def is_excluded(rel_path: str, patterns: list[str]) -> bool:
 
 def collect_tracked_numstat(repo: Path, base: str, patterns: list[str]) -> dict[str, int]:
     proc = subprocess.run(
-        ["git", "diff", "--numstat", "--no-renames", "-z", base],
+        ["git", "diff", "--no-ext-diff", "--no-color", "--numstat", "--no-renames", "-z", base],
         cwd=str(repo),
         text=True,
         capture_output=True,
@@ -72,18 +74,21 @@ def collect_untracked_lines(repo: Path, patterns: list[str]) -> dict[str, int]:
         capture_output=True,
     )
     if proc.returncode != 0:
-        return {}
+        refuse(f"git ls-files failed: {proc.stderr.strip()}")
     extra: dict[str, int] = {}
     for rel in (p for p in proc.stdout.split("\0") if p):
         if is_excluded(rel, patterns):
             continue
         full = repo / rel
+        if full.is_symlink():
+            extra[rel] = 1
+            continue
         if not full.is_file():
             continue
         try:
             raw = full.read_bytes()
-        except OSError:
-            continue
+        except OSError as exc:
+            refuse(f"unreadable untracked file {rel}: {exc}")
         if b"\x00" in raw[:4096]:
             extra[rel] = 0
             continue
@@ -95,16 +100,50 @@ def git_short_head(repo: Path) -> str:
     proc = subprocess.run(["git", "rev-parse", "--short", "HEAD"], cwd=str(repo), text=True, capture_output=True)
     if proc.returncode != 0:
         return "no-git"
-    return proc.stdout.strip()
+    head = proc.stdout.strip()
+    status = subprocess.run(
+        ["git", "status", "--porcelain", "--untracked-files=no"],
+        cwd=str(repo),
+        text=True,
+        capture_output=True,
+    )
+    if status.returncode == 0 and status.stdout.strip():
+        return f"{head}+dirty"
+    return head
+
+
+def kill_process_tree(proc: subprocess.Popen[bytes]) -> None:
+    if hasattr(os, "killpg"):
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+            return
+        except ProcessLookupError:
+            return
+        except OSError:
+            proc.kill()
+            return
+    proc.kill()
 
 
 def run_test_gate(cmd: str, repo: Path, timeout: int) -> None:
+    proc = subprocess.Popen(
+        cmd,
+        cwd=str(repo),
+        shell=True,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        start_new_session=True,
+    )
     try:
-        proc = subprocess.run(cmd, cwd=str(repo), shell=True, text=True, capture_output=True, timeout=timeout)
+        out_b, err_b = proc.communicate(timeout=timeout)
     except subprocess.TimeoutExpired:
+        kill_process_tree(proc)
+        proc.communicate()
         refuse(f"test command timed out after {timeout}s", test_cmd=cmd)
     if proc.returncode != 0:
-        combined = ((proc.stdout or "") + "\n" + (proc.stderr or "")).strip()
+        out_s = (out_b or b"").decode("utf-8", errors="replace")
+        err_s = (err_b or b"").decode("utf-8", errors="replace")
+        combined = (out_s + "\n" + err_s).strip()
         refuse("test command failed; fix before ratcheting", exit_code=proc.returncode, tail=combined.splitlines()[-12:])
 
 
@@ -146,10 +185,17 @@ def cmd_check(args: argparse.Namespace) -> int:
     )
 
 
-def validate_state_text(text: str, max_lines: int) -> dict:
+def validate_state_text(text: str, max_lines: int, max_line_chars: int = 200) -> dict:
     lines = text.splitlines()
     if len(lines) > max_lines:
         refuse(f"STATE.md has {len(lines)} lines (max {max_lines}); trim old narrative", line_count=len(lines))
+    overlong = [idx for idx, ln in enumerate(lines, start=1) if len(ln) > max_line_chars]
+    if overlong:
+        refuse(
+            f"STATE.md line exceeds {max_line_chars} characters; keep entries concise",
+            max_line_chars=max_line_chars,
+            overlong_lines=overlong,
+        )
 
     h2_indices: list[tuple[int, str]] = []
     seen_required: set[str] = set()
@@ -174,7 +220,7 @@ def validate_state_text(text: str, max_lines: int) -> dict:
         body = [ln.strip() for ln in lines[start_line + 1 : end_line] if ln.strip()]
         if not body:
             refuse(f"section {header!r} must contain at least one non-empty line")
-    return {"line_count": len(lines), "max_lines": max_lines, "passed": True}
+    return {"line_count": len(lines), "max_line_chars": max_line_chars, "max_lines": max_lines, "passed": True}
 
 
 def single_line(label: str, raw: str) -> str:

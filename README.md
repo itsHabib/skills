@@ -4,6 +4,8 @@ Opinionated dev-workflow skills for [Claude Code](https://claude.com/claude-code
 
 [Seven portable coding skills](coding/README.md) help you find a bug, check a fix and reuse what worked. Each fits in a chat prompt. Try the optional Python example to see which test broke even as the pass count increased.
 
+[Six execution & verification guardrails](guardrails/README.md) pair `<= 85`-line prose protocols with zero-dependency CLI gates and copy-in templates (`exit 2` on guardrail/seal/tamper/budget refusals; `exit 1` on `lock.py`/`lock.mjs` counterexamples or `vice.py` Strike 1; add `.scratch/` to `.gitignore`). Includes `contract-lock-harness` copy-in Python/Node/Go/Rust templates verified by `verify_skill_templates.py`, two-strike debugging reverts, disk-verified caller checklists, exhaustive `State x Event` decision grids, `<= 20`-line slice checkpoints, and fresh-context adversarial diff breaks.
+
 ## Install
 
 **Recommended — [skill-sync](https://github.com/itsHabib/skill-sync):**
@@ -46,12 +48,12 @@ Copy individual dirs if you want a subset.
 | `/boost` | Unblock engineering, algorithm and research work with focused experiments, side-agent missions and a verified handback; includes questions for steering stuck investigations. |
 | `/plan-work` | Turn an initiative into a vision, milestones, epics and dependency-ordered tasks with acceptance evidence and a concrete first deliverable. |
 | `/first-slice` | Plan a product, its milestones and the first build. Test whether an independent agent can reproduce the result from a public brief. |
-| `/contract-lock-harness` | Seal a small read-only two-key contract (`requires`, `ensures`, seeded property generator, and planted mutants) before dispatching a builder agent, pin its SHA-256 hash in the brief, and verify delivery with an unseen-seed sweep, escape-hatch scan, and shrunk counterexamples (Python, Node, Go, Rust). |
-| `/bug-vice` | Pin a deterministic failing reproducer before editing source, test one falsifiable single-seam hypothesis at a time, and enforce a two-strike revert and ruled-out ledger (`vice.py`). |
-| `/blast-radius-pin` | Pin verbatim symbol signatures from disk, enumerate every caller and importer into a verified checklist, and anchor changes to one existing repository exemplar before editing shared code (`pin.py`). |
-| `/state-grid` | Enumerate every `State x Event` transition in an explicit Markdown decision table before writing branching code, reject missing or wildcard cells, and emit parameterized table tests (`grid.py`). |
-| `/slice-ratchet` | Cap each implementation pass to a single-seam diff budget, verify green tests at each ratchet point, and write a `<= 20`-line `STATE.md` handoff for fresh-context continuation (`ratchet.py`). |
-| `/blind-breaker` | Scan added diff lines for escape hatches and silent error swallowing, then generate a zero-rationale cold-read packet so an independent fresh-context reviewer attempts to construct a failing input trace (`breaker.py`). |
+| [`/contract-lock-harness`](skills/contract-lock-harness/SKILL.md) | Seal a small read-only two-key contract (`requires`, `ensures`, seeded property generator, and planted mutants) before dispatching a builder agent, pin its SHA-256 hash in the brief, and verify delivery with an unseen-seed sweep, escape-hatch scan, and shrunk counterexamples (Python, Node, Go, Rust). |
+| [`/bug-vice`](skills/bug-vice/SKILL.md) | Pin a deterministic failing reproducer before editing source, test one falsifiable single-seam hypothesis at a time, and enforce a two-strike revert and ruled-out ledger (`vice.py`). |
+| [`/blast-radius-pin`](skills/blast-radius-pin/SKILL.md) | Pin verbatim symbol signatures from disk, enumerate every caller and importer into a verified checklist, and anchor changes to one existing repository exemplar before editing shared code (`pin.py`). |
+| [`/state-grid`](skills/state-grid/SKILL.md) | Enumerate every `State x Event` transition in an explicit Markdown decision table before writing branching code, reject missing or wildcard cells, and emit parameterized table tests (`grid.py`). |
+| [`/slice-ratchet`](skills/slice-ratchet/SKILL.md) | Cap each implementation pass to a single-seam diff budget, verify green tests at each ratchet point, and write a `<= 20`-line `STATE.md` handoff for fresh-context continuation (`ratchet.py`). |
+| [`/blind-breaker`](skills/blind-breaker/SKILL.md) | Scan added diff lines for escape hatches and silent error swallowing, then generate a zero-rationale cold-read packet so an independent fresh-context reviewer attempts to construct a failing input trace (`breaker.py`). |
 | `/counterfactual-data-engine` | Instrument multi-step planners, solvers, or decision hosts to log leak-free counterfactual candidate sets, constraint-violation repair pairs, and group-split datasets for specialist models. |
 | `/invariant-cascade-bakeoff` | Design and evaluate constrained decision cascades where deterministic pre/post guards enforce hard invariants and every specialist claim is tested against lookup and tree baselines on end-to-end replay. |
 | `/consensus` | Collect independent proposals and explicit votes in a shared folder across apps and providers; optionally run a bounded Claude/Codex comparison. |

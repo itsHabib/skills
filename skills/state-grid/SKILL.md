@@ -13,21 +13,24 @@ Imperative `if/else` chains hide missing edge cases: duplicate retries, out-of-o
 
 ### 1. Write the explicit Markdown transition table
 
-Create `.scratch/grid.md` with an optional `Terminal:` header line and a pipe table covering `State | Event | Guard | Next State | Action` (`Guard` may be omitted when transitions are unconditional, using `-` when unconditional in guarded tables):
+Create `.scratch/grid.md` with optional `Terminal:` and `Events:` header lines and a pipe table covering `State | Event | Guard | Next State | Action` (`Guard` may be omitted when transitions are unconditional, using `-` when unconditional in guarded tables):
 
 ```markdown
-Terminal: SUCCEEDED, FAILED
+Terminal: SUCCEEDED, FAILED, DEAD_LETTER
+Events: SUBMIT, COMPLETE, TIMEOUT, CANCEL
 
-| State   | Event   | Guard        | Next State | Action                  |
-|---------|---------|--------------|------------|-------------------------|
-| PENDING | SUBMIT  | valid_input  | RUNNING    | enqueue_job             |
-| PENDING | SUBMIT  | invalid      | FAILED     | reject_400              |
-| PENDING | TIMEOUT | -            | FAILED     | expire_request          |
-| PENDING | CANCEL  | -            | FAILED     | mark_cancelled          |
-| RUNNING | SUBMIT  | -            | RUNNING    | idempotent_noop         |
-| RUNNING | TIMEOUT | retries < 3  | PENDING    | schedule_backoff        |
-| RUNNING | TIMEOUT | retries >= 3 | FAILED     | record_dead_letter      |
-| RUNNING | CANCEL  | -            | FAILED     | send_abort_signal       |
+| State   | Event    | Guard           | Next State  | Action             |
+|---------|----------|-----------------|-------------|--------------------|
+| PENDING | SUBMIT   | valid_input     | RUNNING     | enqueue_job        |
+| PENDING | SUBMIT   | not valid_input | FAILED      | reject_400         |
+| PENDING | COMPLETE | -               | PENDING     | ignore_premature   |
+| PENDING | TIMEOUT  | -               | FAILED      | expire_request     |
+| PENDING | CANCEL   | -               | FAILED      | mark_cancelled     |
+| RUNNING | SUBMIT   | -               | RUNNING     | idempotent_noop    |
+| RUNNING | COMPLETE | -               | SUCCEEDED   | persist_result     |
+| RUNNING | TIMEOUT  | retries < 3     | PENDING     | schedule_backoff   |
+| RUNNING | TIMEOUT  | retries >= 3    | DEAD_LETTER | record_dead_letter |
+| RUNNING | CANCEL   | -               | FAILED      | send_abort_signal  |
 ```
 
 ### 2. Verify Cartesian completeness and zero wildcards
@@ -38,8 +41,9 @@ python3 <skill-dir>/scripts/grid.py check .scratch/grid.md
 
 `check` refuses (`exit 2`) if:
 
-- any cell is blank or uses placeholder/catch-all tokens (`TODO`, `TBD`, `*`, `else`, `any`, `default`),
-- any `(non-terminal State, Event)` pair is missing from the table,
+- any cell is blank or uses placeholder/catch-all tokens (`TODO`, `TBD`, `*`, `\*`, `else`, `otherwise`, `other`, `fallback`, `catch-all`, `any`, `default`),
+- any `(non-terminal State, Event)` pair (including events listed in `Events:` or `--events`) is missing,
+- conditional guards on `(State, Event)` leave numeric gaps/overlaps or lack an explicit boolean complement (`g` / `not g`),
 - duplicate `(State, Event, Guard)` rows create an ambiguous transition, or
 - a `Next State` is neither a declared source `State` nor listed in `Terminal:`.
 

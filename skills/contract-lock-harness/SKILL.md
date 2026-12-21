@@ -58,11 +58,11 @@ Paste the `brief-top-slice.txt` block from [references/templates.md](references/
 Run verify with **your** copy of the harness and contract, not files the worker could edit:
 
 ```sh
-python3 lock.py verify contract.py rate_limit.py $(git diff --name-only --diff-filter=AM BASE...HEAD) --pin LOCK_SHA --out vbom.json
+python3 lock.py verify contract.py rate_limit.py $(git diff --name-only --diff-filter=AMR BASE...HEAD) --pin LOCK_SHA --out vbom.json
 python3 lock.py verify contract.py rate_limit.py --pin LOCK_SHA --seed $RANDOM --cases 5000
 ```
 
-`verify` refuses cold (exit 2, implementation never imported) if the lock is missing or does not match the pin, or if the contract or harness hash differs from the lock. Otherwise it scans every listed file for escape hatches and forbidden literals, checks the examples and sweeps the seeded cases. On the first failing case it shrinks the input greedily (dropping list chunks, then lowering numbers toward zero while keeping candidates legal and failing) and emits a **VBOM** (verification bill of materials) recording hashes, seed, valid-case counts, hatches and the shrunk counterexample.
+`verify` exits `2` on seal, tamper, vacuity or CLI gate failures (refusing cold before importing the implementation) and exits `1` on escape hatches or counterexamples. When the seal matches, it scans every listed file for escape hatches and forbidden literals, checks the examples, sweeps the seeded cases, shrinks the first failing input greedily toward zero, and emits a **VBOM** (verification bill of materials) recording hashes, seed, valid-case counts, hatches and the shrunk counterexample.
 
 Accept only `"passed": true` on both the sealed seed and a fresh one (`min(MIN_WITNESSES, max(1, cases // 4))` legal witnesses from the requested seed itself; for the template's off-by-one builder, 1,000 cases shrink to `[[0, 0], 1, 1]`).
 
@@ -74,8 +74,8 @@ Report the lock hash you pinned, both VBOMs (sealed and fresh seed), the shrunk 
 
 ## Limits
 
-- A sweep is a sample unless enumerated; the hatch scan is a tripwire, so pass every changed file and read the diff.
-- `ensures` can be wrong too (pair mutants with hand-worked examples), and infinite loops require an outer timeout.
+- `lock.py` and `lock.mjs` load the target in-process; run inside subprocess or container isolation when defending against runtime frame or module monkey-patching, and wrap sweeps in an outer timeout.
+- A sweep is a sample unless enumerated; `ensures` can be wrong too (pair mutants with hand-worked examples), and the hatch scan is a tripwire, so pass every changed file and read the diff.
 - Check templates after edits: `python3 -B scripts/verify_skill_templates.py` (from this skill's directory).
 
 ## No-shell / prose-only fallback

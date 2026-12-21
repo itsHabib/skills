@@ -31,6 +31,7 @@ Once `scan` passes (`exit 0`), generate the adversarial prompt packet:
 ```sh
 python3 <skill-dir>/scripts/breaker.py packet \
   --base HEAD \
+  --include-untracked \
   --goal "Idempotent webhook ingestion with duplicate event deduplication" \
   --test-summary "pytest -q tests/test_webhooks.py (18 passed)" \
   --out .scratch/breaker-packet.md

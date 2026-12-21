@@ -6,6 +6,7 @@ from __future__ import annotations
 import argparse
 import fnmatch
 import json
+import os
 import re
 import subprocess
 import sys
@@ -18,8 +19,8 @@ RULES: list[tuple[str, re.Pattern[str]]] = [
     (
         "swallowed_exception",
         re.compile(
-            r"\bexcept(?:\s+[^:]+)?\s*:\s*(?:pass|\.\.\.)\b"
-            r"|^\s*except\s*:\s*$"
+            r"\bexcept(?:\s+[^:#]+)?\s*:\s*(?:pass\b|\.\.\.(?=\s*(?:#|$)))"
+            r"|^\s*except\s*:\s*(?:#.*)?$"
             r"|\bcatch\s*(?:\([^)]*\))?\s*\{\s*\}"
             r"|^\s*_\s*=\s*err\b"
         ),
@@ -27,7 +28,8 @@ RULES: list[tuple[str, re.Pattern[str]]] = [
     (
         "skipped_test",
         re.compile(
-            r"\.(?:skip|only)\s*\("
+            r"\b(?:describe|it|test|context|suite)\.(?:skip|only)\s*\("
+            r"|\.(?:skip|only)\s*\(\s*[\"'`]"
             r"|\b(?:xit|xdescribe|it\.todo|test\.todo)\s*\("
             r"|@pytest\.mark\.skip\b|\bunittest\.skip\b"
             r"|#\[\s*ignore\b|\bt\.Skip(?:Now|f)?\s*\("
@@ -42,7 +44,14 @@ RULES: list[tuple[str, re.Pattern[str]]] = [
             r"|#\[\s*allow\s*\(\s*warnings\s*\)\s*\]"
         ),
     ),
-    ("debug_leftover", re.compile(r"\bbreakpoint\s*\(\s*\)|\bpdb\.set_trace\s*\(\s*\)|^\s*debugger\s*;?")),
+    (
+        "debug_leftover",
+        re.compile(
+            r"\bbreakpoint\s*\(\s*\)"
+            r"|\bpdb\.set_trace\s*\(\s*\)"
+            r"|^\s*debugger\b\s*;?\s*(?://.*)?$"
+        ),
+    ),
     ("unfinished_stub", re.compile(r"\braise\s+NotImplementedError\b|\btodo!\s*\(|\bunimplemented!\s*\(")),
 ]
 
@@ -51,6 +60,11 @@ PY_NOP_BODY_RE = re.compile(r"^\s*(?:pass|\.\.\.)\s*(?:#.*)?$")
 BRACE_CATCH_HEAD_RE = re.compile(r"\bcatch\s*(?:\([^)]*\))?\s*\{\s*(?://.*)?$")
 BRACE_CLOSE_RE = re.compile(r"^\s*\}\s*;?\s*(?://.*)?$")
 TRIVIAL_COMMENT_OR_BLANK_RE = re.compile(r"^\s*(?:#.*|//.*)?$")
+COMMENT_LINE_RE = re.compile(r"^\s*(?:#|//)")
+RAISE_OR_THROW_RE = re.compile(r"(?:^\s*|[:{};)\]]\s*|\belse\s+|=>\s*)(?:raise|throw)\b")
+SILENT_FALLBACK_RE = re.compile(r"^\s*(?:pass|\.\.\.|return(?:\s+None)?\s*;?)\s*(?:#.*|//.*)?$")
+
+HunkLine = tuple[str, int, str, str]
 
 
 def refuse(reason: str, **extra: object) -> None:
@@ -88,51 +102,80 @@ def is_packet_excluded(rel_path: str, excludes: list[str]) -> bool:
     return any(fnmatch.fnmatch(rel_path, pat) or fnmatch.fnmatch(name, pat) for pat in excludes)
 
 
-def parse_unified_added_lines(diff_text: str) -> list[tuple[str, int, str]]:
-    added: list[tuple[str, int, str]] = []
+def consume_hunk_line(
+    raw: str,
+    current_file: str,
+    line_no: int,
+    old_rem: int,
+    new_rem: int,
+    hunk_lines: list[HunkLine],
+) -> tuple[int, int, int]:
+    if raw.startswith("\\"):
+        return line_no, old_rem, new_rem
+    if raw.startswith("+"):
+        if current_file:
+            hunk_lines.append((current_file, line_no, raw[1:], "add"))
+        return line_no + 1, old_rem, max(0, new_rem - 1)
+    if raw.startswith("-"):
+        if current_file:
+            hunk_lines.append((current_file, line_no, raw[1:], "del"))
+        return line_no, max(0, old_rem - 1), new_rem
+    if raw.startswith(" "):
+        if current_file:
+            hunk_lines.append((current_file, line_no, raw[1:], "ctx"))
+        return line_no + 1, max(0, old_rem - 1), max(0, new_rem - 1)
+    return line_no, old_rem, new_rem
+
+
+def parse_unified_hunks(diff_text: str) -> list[list[HunkLine]]:
+    hunks: list[list[HunkLine]] = []
+    current_hunk: list[HunkLine] = []
     current_file = ""
     line_no = 0
     old_rem = 0
     new_rem = 0
 
     for raw in diff_text.splitlines():
-        in_hunk = old_rem > 0 or new_rem > 0
-        if not in_hunk and raw.startswith("+++ "):
+        if old_rem > 0 or new_rem > 0:
+            line_no, old_rem, new_rem = consume_hunk_line(
+                raw, current_file, line_no, old_rem, new_rem, current_hunk
+            )
+            continue
+        if raw.startswith("+++ "):
             target = raw[4:].strip()
             current_file = "" if target == "/dev/null" else re.sub(r"^b/", "", target)
             continue
-        if not in_hunk:
-            hunk = HUNK_RE.match(raw)
-            if hunk:
-                old_rem = int(hunk.group(2)) if hunk.group(2) is not None else 1
-                line_no = int(hunk.group(3))
-                new_rem = int(hunk.group(4)) if hunk.group(4) is not None else 1
+        match = HUNK_RE.match(raw)
+        if not match:
             continue
-        if raw.startswith("\\"):
-            continue
-        if raw.startswith("+"):
-            if current_file:
-                added.append((current_file, line_no, raw[1:]))
-            line_no += 1
-            new_rem = max(0, new_rem - 1)
-            continue
-        if raw.startswith("-"):
-            old_rem = max(0, old_rem - 1)
-            continue
-        if raw.startswith(" "):
-            line_no += 1
-            old_rem = max(0, old_rem - 1)
-            new_rem = max(0, new_rem - 1)
-    return added
+        if current_hunk:
+            hunks.append(current_hunk)
+        current_hunk = []
+        old_rem = int(match.group(2)) if match.group(2) is not None else 1
+        line_no = int(match.group(3))
+        new_rem = int(match.group(4)) if match.group(4) is not None else 1
+
+    if current_hunk:
+        hunks.append(current_hunk)
+    return hunks
+
+
+def parse_unified_added_lines(diff_text: str) -> list[tuple[str, int, str]]:
+    return [
+        (rel, ln, txt)
+        for hunk in parse_unified_hunks(diff_text)
+        for rel, ln, txt, kind in hunk
+        if kind == "add"
+    ]
 
 
 def git_diff_text(repo: Path, base: str, unified: int, paths: list[str] | None = None) -> str:
-    cmd = ["git", "diff", "--no-renames", f"-U{unified}", base]
+    cmd = ["git", "diff", "--no-ext-diff", "--no-color", "--no-renames", f"-U{unified}", base]
     if paths is not None:
         if not paths:
             return ""
         cmd.extend(["--", *paths])
-    proc = subprocess.run(cmd, cwd=str(repo), text=True, capture_output=True)
+    proc = subprocess.run(cmd, cwd=str(repo), encoding="utf-8", errors="replace", capture_output=True)
     if proc.returncode != 0:
         refuse(f"git diff {base} failed: {proc.stderr.strip()}")
     return proc.stdout
@@ -140,7 +183,7 @@ def git_diff_text(repo: Path, base: str, unified: int, paths: list[str] | None =
 
 def git_changed_tracked_files(repo: Path, base: str, excludes: list[str]) -> list[str]:
     proc = subprocess.run(
-        ["git", "diff", "--no-renames", "--name-only", "-z", base],
+        ["git", "diff", "--no-ext-diff", "--no-color", "--no-renames", "--name-only", "-z", base],
         cwd=str(repo),
         text=True,
         capture_output=True,
@@ -151,6 +194,26 @@ def git_changed_tracked_files(repo: Path, base: str, excludes: list[str]) -> lis
     return sorted(p for p in raw_paths if not is_packet_excluded(p, excludes))
 
 
+def read_untracked_entry(repo: Path, rel: str) -> list[tuple[str, int, str]]:
+    full = repo / rel
+    if full.is_symlink():
+        try:
+            target = os.readlink(full)
+        except OSError as exc:
+            refuse(f"unreadable untracked symlink {rel}: {exc}")
+        return [(rel, 1, target)]
+    if not full.is_file():
+        return []
+    try:
+        raw = full.read_bytes()
+    except OSError as exc:
+        refuse(f"unreadable untracked file {rel}: {exc}")
+    if b"\x00" in raw[:4096]:
+        return []
+    lines = raw.decode("utf-8", errors="ignore").splitlines()
+    return [(rel, idx, text) for idx, text in enumerate(lines, start=1)]
+
+
 def collect_untracked_added(repo: Path) -> list[tuple[str, int, str]]:
     proc = subprocess.run(
         ["git", "ls-files", "-z", "--others", "--exclude-standard"],
@@ -159,74 +222,171 @@ def collect_untracked_added(repo: Path) -> list[tuple[str, int, str]]:
         capture_output=True,
     )
     if proc.returncode != 0:
-        return []
+        refuse(f"git ls-files failed: {proc.stderr.strip()}")
     entries: list[tuple[str, int, str]] = []
     for rel in sorted(p for p in proc.stdout.split("\0") if p):
-        full = repo / rel
-        if not full.is_file():
-            continue
-        try:
-            raw = full.read_bytes()
-        except OSError:
-            continue
-        if b"\x00" in raw[:4096]:
-            continue
-        for idx, text in enumerate(raw.decode("utf-8", errors="ignore").splitlines(), start=1):
-            entries.append((rel, idx, text))
+        entries.extend(read_untracked_entry(repo, rel))
     return entries
 
 
-def scan_added_lines(
-    entries: list[tuple[str, int, str]],
-    excludes: list[str],
-    scan_docs: bool,
-    allowed_rules: set[str],
-    strict_todos: bool,
-) -> list[dict]:
-    active_rules = list(RULES)
-    if strict_todos:
-        active_rules.append(("todo_comment", re.compile(r"\b(?:TODO|FIXME|XXX|HACK)\b")))
-    findings: list[dict] = []
-    by_file: dict[str, list[tuple[int, str]]] = {}
-    for rel, line_no, text in entries:
-        if should_skip_path(rel, excludes, scan_docs):
+def untracked_to_hunks(entries: list[tuple[str, int, str]]) -> list[list[HunkLine]]:
+    by_file: dict[str, list[HunkLine]] = {}
+    for rel, ln, txt in entries:
+        by_file.setdefault(rel, []).append((rel, ln, txt, "add"))
+    return list(by_file.values())
+
+
+def is_raise_or_throw_line(text: str) -> bool:
+    if COMMENT_LINE_RE.match(text):
+        return False
+    return bool(RAISE_OR_THROW_RE.search(text))
+
+
+FUNC_HEAD_RE = re.compile(
+    r"^\s*(?:export\s+)?(?:pub(?:\([^)]*\))?\s+)?(?:async\s+)?(?:def|func|function|fn)\b"
+)
+
+
+FUNC_NAME_RE = re.compile(
+    r"^\s*(?:export\s+)?(?:pub(?:\([^)]*\))?\s+)?(?:async\s+)?"
+    r"(?:def\s+|fn\s+|function\b\s*\*?\s*|func\s+(?:\([^)]*\)\s*)?|(?:const|let|var)\s+)"
+    r"([A-Za-z_$][A-Za-z0-9_$]*)"
+)
+
+
+def extract_func_name(text: str) -> str:
+    match = FUNC_NAME_RE.match(text)
+    return match.group(1) if match else ""
+
+
+def is_inside_wholly_deleted_function(hunk: list[HunkLine], target_idx: int) -> bool:
+    _, _, target_txt, _ = hunk[target_idx]
+    ceiling_indent = len(target_txt) - len(target_txt.lstrip(" \t"))
+    fn_idx: int | None = None
+    fn_indent = -1
+    fn_name = ""
+    for idx in range(target_idx - 1, -1, -1):
+        _, _, txt, kind = hunk[idx]
+        if not txt.strip():
             continue
-        findings.extend(match_line_rules(rel, line_no, text, active_rules, allowed_rules))
-        by_file.setdefault(rel, []).append((line_no, text))
-    if "swallowed_exception" not in allowed_rules:
-        for rel, file_lines in by_file.items():
-            findings.extend(detect_multiline_swallowed(rel, file_lines))
-    return findings
+        ind = len(txt) - len(txt.lstrip(" \t"))
+        if ind >= ceiling_indent:
+            continue
+        ceiling_indent = ind
+        if kind != "del":
+            return False
+        if FUNC_HEAD_RE.match(txt):
+            fn_idx = idx
+            fn_indent = ind
+            fn_name = extract_func_name(txt)
+            break
+        if ind == 0:
+            return False
+    if fn_idx is None:
+        return False
+    if fn_name and any(
+        kind == "add" and extract_func_name(txt) == fn_name for _, _, txt, kind in hunk
+    ):
+        return False
+    for idx in range(fn_idx + 1, len(hunk)):
+        _, _, txt, kind = hunk[idx]
+        if kind == "add" or not txt.strip():
+            continue
+        ind = len(txt) - len(txt.lstrip(" \t"))
+        if ind < fn_indent:
+            break
+        if ind == fn_indent:
+            if txt.lstrip().startswith(("}", ")")):
+                return kind == "del"
+            break
+        if kind != "del":
+            return False
+    return True
 
 
-def detect_multiline_swallowed(rel: str, file_lines: list[tuple[int, str]]) -> list[dict]:
+def detect_deleted_error_raise(rel: str, hunk: list[HunkLine]) -> list[dict]:
+    deleted_raises = [
+        (ln, txt)
+        for idx, (_, ln, txt, kind) in enumerate(hunk)
+        if kind == "del" and is_raise_or_throw_line(txt) and not is_inside_wholly_deleted_function(hunk, idx)
+    ]
+    if not deleted_raises:
+        return []
+    has_added_raise = any(is_raise_or_throw_line(txt) for _, _, txt, kind in hunk if kind == "add")
+    if has_added_raise:
+        return []
+    fallbacks = [(ln, txt) for _, ln, txt, kind in hunk if kind == "add" and SILENT_FALLBACK_RE.match(txt)]
+    if fallbacks:
+        ln, txt = fallbacks[0]
+        return [
+            {
+                "file": rel,
+                "line": ln,
+                "rule": "swallowed_exception",
+                "snippet": f"-{deleted_raises[0][1].strip()} -> +{txt.strip()}"[:160],
+            }
+        ]
+    surviving = [(ln, txt) for _, ln, txt, kind in hunk if kind in ("ctx", "add") and txt.strip()]
+    anchor_ln = surviving[-1][0] if surviving else max(1, deleted_raises[-1][0])
+    return [
+        {
+            "file": rel,
+            "line": anchor_ln,
+            "rule": "swallowed_exception",
+            "snippet": f"deleted raise/throw without replacement: -{deleted_raises[0][1].strip()}"[:160],
+        }
+    ]
+
+
+def detect_multiline_swallowed(rel: str, file_lines: list[tuple[int, str, str]]) -> list[dict]:
     hits: list[dict] = []
-    ordered = sorted(file_lines, key=lambda pair: pair[0])
-    for idx, (ln1, txt1) in enumerate(ordered):
+    ordered = sorted(file_lines, key=lambda item: item[0])
+    for idx, (ln1, txt1, kind1) in enumerate(ordered):
         is_py = bool(PY_EXCEPT_HEAD_RE.match(txt1))
         is_brace = bool(BRACE_CATCH_HEAD_RE.search(txt1)) and not re.search(r"\{\s*\}", txt1)
         if not (is_py or is_brace):
             continue
-        next_pair = next_meaningful_contiguous(ordered, idx, ln1)
-        if next_pair is None:
+        next_item = next_meaningful_contiguous(ordered, idx, ln1)
+        if next_item is None:
             continue
-        ln2, txt2 = next_pair
+        ln2, txt2, kind2 = next_item
+        if kind1 != "add" and kind2 != "add":
+            continue
+        report_ln = ln1 if kind1 == "add" else ln2
         if is_py and PY_NOP_BODY_RE.match(txt2):
-            hits.append({"file": rel, "line": ln1, "rule": "swallowed_exception", "snippet": f"{txt1.strip()} / {txt2.strip()}"[:160]})
+            hits.append(
+                {
+                    "file": rel,
+                    "line": report_ln,
+                    "rule": "swallowed_exception",
+                    "snippet": f"{txt1.strip()} / {txt2.strip()}"[:160],
+                }
+            )
         if is_brace and BRACE_CLOSE_RE.match(txt2):
-            hits.append({"file": rel, "line": ln1, "rule": "swallowed_exception", "snippet": f"{txt1.strip()} {txt2.strip()}"[:160]})
+            hits.append(
+                {
+                    "file": rel,
+                    "line": report_ln,
+                    "rule": "swallowed_exception",
+                    "snippet": f"{txt1.strip()} {txt2.strip()}"[:160],
+                }
+            )
     return hits
 
 
-def next_meaningful_contiguous(ordered: list[tuple[int, str]], start_idx: int, start_ln: int) -> tuple[int, str] | None:
+def next_meaningful_contiguous(
+    ordered: list[tuple[int, str, str]],
+    start_idx: int,
+    start_ln: int,
+) -> tuple[int, str, str] | None:
     expected_ln = start_ln + 1
-    for ln, txt in ordered[start_idx + 1 :]:
+    for ln, txt, kind in ordered[start_idx + 1 :]:
         if ln != expected_ln:
             return None
         if TRIVIAL_COMMENT_OR_BLANK_RE.match(txt):
             expected_ln += 1
             continue
-        return ln, txt
+        return ln, txt, kind
     return None
 
 
@@ -246,16 +406,79 @@ def match_line_rules(
     return hits
 
 
+def scan_single_hunk(
+    hunk: list[HunkLine],
+    excludes: list[str],
+    scan_docs: bool,
+    active_rules: list[tuple[str, re.Pattern[str]]],
+    allowed_rules: set[str],
+) -> tuple[list[dict], int]:
+    if not hunk:
+        return [], 0
+    rel = hunk[0][0]
+    if should_skip_path(rel, excludes, scan_docs):
+        return [], 0
+    findings: list[dict] = []
+    visible: list[tuple[int, str, str]] = []
+    added_count = 0
+    for _, line_no, text, kind in hunk:
+        if kind == "add":
+            added_count += 1
+            findings.extend(match_line_rules(rel, line_no, text, active_rules, allowed_rules))
+        if kind in ("add", "ctx"):
+            visible.append((line_no, text, kind))
+    if "swallowed_exception" in allowed_rules:
+        return findings, added_count
+    findings.extend(detect_multiline_swallowed(rel, visible))
+    has_swallowed = any(item["rule"] == "swallowed_exception" for item in findings)
+    if not has_swallowed:
+        findings.extend(detect_deleted_error_raise(rel, hunk))
+    return findings, added_count
+
+
+def scan_hunks(
+    hunks: list[list[HunkLine]],
+    excludes: list[str],
+    scan_docs: bool,
+    allowed_rules: set[str],
+    strict_todos: bool,
+) -> tuple[list[dict], int]:
+    active_rules = list(RULES)
+    if strict_todos:
+        active_rules.append(("todo_comment", re.compile(r"\b(?:TODO|FIXME|XXX|HACK)\b")))
+    findings: list[dict] = []
+    scanned_added = 0
+    for hunk in hunks:
+        hunk_findings, hunk_added = scan_single_hunk(hunk, excludes, scan_docs, active_rules, allowed_rules)
+        findings.extend(hunk_findings)
+        scanned_added += hunk_added
+    return findings, scanned_added
+
+
 def run_scan(args: argparse.Namespace) -> tuple[list[dict], int]:
     repo = resolve_repo(args.repo)
     excludes = [p.strip() for p in args.exclude.split(",") if p.strip()]
     allowed = set(args.allow_rule or [])
-    entries = parse_unified_added_lines(git_diff_text(repo, args.base, unified=0))
+    hunks = parse_unified_hunks(git_diff_text(repo, args.base, unified=1))
     if args.include_untracked:
-        entries.extend(collect_untracked_added(repo))
-    scanned = [e for e in entries if not should_skip_path(e[0], excludes, args.scan_docs)]
-    findings = scan_added_lines(entries, excludes, args.scan_docs, allowed, args.strict_todos)
-    return findings, len(scanned)
+        hunks.extend(untracked_to_hunks(collect_untracked_added(repo)))
+    findings, scanned_added = scan_hunks(hunks, excludes, args.scan_docs, allowed, args.strict_todos)
+    if "swallowed_exception" not in allowed:
+        wide_hunks = parse_unified_hunks(git_diff_text(repo, args.base, unified=4))
+        seen_keys = {(item["file"], item["line"], item["rule"]) for item in findings}
+        for w_hunk in wide_hunks:
+            if not w_hunk:
+                continue
+            rel = w_hunk[0][0]
+            if should_skip_path(rel, excludes, args.scan_docs):
+                continue
+            visible = [(ln, txt, kind) for _, ln, txt, kind in w_hunk if kind in ("add", "ctx")]
+            for hit in detect_multiline_swallowed(rel, visible):
+                key = (hit["file"], hit["line"], hit["rule"])
+                if key not in seen_keys:
+                    seen_keys.add(key)
+                    findings.append(hit)
+    return findings, scanned_added
 
 
 def cmd_scan(args: argparse.Namespace) -> int:
@@ -273,7 +496,8 @@ def build_untracked_patch(repo: Path, excludes: list[str]) -> tuple[str, list[st
             continue
         by_file.setdefault(rel, []).append(text)
     for rel, lines in by_file.items():
-        header = f"diff --git a/{rel} b/{rel}\nnew file\n--- /dev/null\n+++ b/{rel}\n@@ -0,0 +1,{len(lines)} @@\n"
+        mode_line = "new file mode 120000" if (repo / rel).is_symlink() else "new file"
+        header = f"diff --git a/{rel} b/{rel}\n{mode_line}\n--- /dev/null\n+++ b/{rel}\n@@ -0,0 +1,{len(lines)} @@\n"
         body = "\n".join(f"+{ln}" for ln in lines)
         chunks.append(header + body)
     return "\n".join(chunks), sorted(by_file.keys())

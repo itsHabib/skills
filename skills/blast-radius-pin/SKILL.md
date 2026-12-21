@@ -48,7 +48,7 @@ python3 <skill-dir>/scripts/pin.py mark \
 python3 <skill-dir>/scripts/pin.py verify --pin .scratch/pin.json
 ```
 
-`verify` refuses (`exit 2`) if no exemplar is pinned (unless `--no-require-exemplar` is passed), if any recorded site remains `"pending"`, or if new unaccounted references to `--symbol` exist in files you have not marked.
+`verify` refuses (`exit 2`) if no exemplar is pinned (unless `--no-require-exemplar` is passed), if any recorded site remains `"pending"`, or if per-site reconciliation detects drift in `"verified-unchanged"` sites, unremoved sites, or new unpinned references (use `--status removed` when deleting a site).
 
 ## No-shell / prose-only fallback
 
